@@ -241,7 +241,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
       <button class="bigstep" data-step="temps:1" aria-label="Plus une seconde">+</button>
     </div>
     <input type="range" id="tempsRange" min="10" max="60" step="1" aria-label="Temps en secondes">
-    <div class="rangescale"><span>10 s</span><span>cible 25–30 s</span><span>60 s</span></div>
+    <div class="rangescale"><span>10 s</span><span id="vTimeTarget">cible 25–30 s</span><span>60 s</span></div>
   </section>
 
   <section class="card">
@@ -250,6 +250,22 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
       <div class="stepper"><button data-step="tasse:-1" aria-label="Moins">−</button><div class="val" id="vTasse"></div><button data-step="tasse:1" aria-label="Plus">+</button></div>
     </div>
     <div class="liveratio">Ratio <b id="vRatio"></b> <span id="vRatioHint"></span></div>
+  </section>
+
+  <section class="card">
+    <p class="label">Options <span class="muted" style="text-transform:none;letter-spacing:0">(facultatives)</span></p>
+    <div class="name">Panier</div>
+    <div id="panierChips" class="chips" style="margin:8px 0 14px"></div>
+    <div class="name">Puck screen</div>
+    <div class="sub">le filtre à trous posé sur le café</div>
+    <div class="taste" id="puckBtns" style="grid-template-columns:repeat(2,1fr);margin:8px 0 14px">
+      <button data-puck="oui">Avec</button>
+      <button data-puck="non">Sans</button>
+    </div>
+    <div class="row">
+      <div><div class="name">Pré-infusion</div><div class="sub">secondes, comptées dans le temps total</div></div>
+      <div class="stepper"><button data-step="preinf:-1" aria-label="Moins">−</button><div class="val" id="vPreinf"></div><button data-step="preinf:1" aria-label="Plus">+</button></div>
+    </div>
   </section>
 
   <section class="card">
@@ -297,7 +313,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 /* =====================================================================
    1. Constantes (tout est stocké sur le téléphone, rien n'est envoyé ailleurs)
    ===================================================================== */
-const HEADER = ['id', 'date', 'heure', 'cafe', 'torrefaction', 'dose_g', 'tasse_g', 'ratio', 'temps_s', 'clics_k6', 'gout', 'note']; // colonnes de l'export CSV
+const HEADER = ['id', 'date', 'heure', 'cafe', 'torrefaction', 'dose_g', 'tasse_g', 'ratio', 'temps_s', 'clics_k6', 'gout', 'note', 'panier', 'puck_screen', 'preinfusion_s']; // colonnes de l'export CSV
 const TIME_LO = 25, TIME_HI = 30;
 const PREINF = 6; // secondes approximatives avant les premières gouttes (sert à estimer le temps à 1:2)
 
@@ -313,6 +329,7 @@ let shots = load('shots', []);
 let cafes = load('cafes', null) || [...new Map(shots.map((s) => [s.cafe, { nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' }])).values()];
 let next = load('next', {});         // "prochaine recette" par café
 let S = load('settings', { cafe: '', tipIdx: 0 });
+if (!S.paniers) S.paniers = ['IMS 18 g', 'Gaggia d’origine'];
 const saveAll = () => { save('cafes', cafes); save('shots', shots); save('next', next); save('settings', S); };
 
 /* =====================================================================
@@ -326,6 +343,8 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const nowHM = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').trim();
+const gr = (n) => fr(n).replace(/,0$/, ''); // poids : 36 ou 36,4
+const timeRange = (s) => { const p = Number(s?.preinf) || 0; return { lo: TIME_LO + p, hi: TIME_HI + p, p }; };
 const ratioOf = (s) => (s.dose > 0 ? s.tasse / s.dose : 0);
 const sortKey = (s) => `${s.date} ${s.heure}`;
 const tours = (c) => { const t = Math.floor(c / 60), r = c % 60; return `${t} tour${t > 1 ? 's' : ''} ${r}`; };
@@ -347,13 +366,13 @@ function profile(roast) {
 }
 const cafeByName = (n) => cafes.find((c) => c.nom === n);
 const roastOf = (shot) => shot.torrefaction || cafeByName(shot.cafe)?.torrefaction || 'moyenne';
-const inTarget = (s) => { const p = profile(roastOf(s)), R = ratioOf(s); return R >= p.lo && R <= p.hi && s.temps >= TIME_LO && s.temps <= TIME_HI; };
+const inTarget = (s) => { const p = profile(roastOf(s)), R = ratioOf(s); const T = timeRange(s); return R >= p.lo && R <= p.hi && s.temps >= T.lo && s.temps <= T.hi; };
 const shotsOf = (cafe) => shots.filter((s) => s.cafe === cafe).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
 /* =====================================================================
    4. Formulaire de saisie
    ===================================================================== */
-const F = { cafe: '', dose: 180, clics: 30, temps: 28, tasse: 36, gout: '', note: '' }; // dose en dixièmes de gramme
+const F = { cafe: '', dose: 180, clics: 30, temps: 28, tasse: 360, gout: '', note: '', panier: '', puck: '', preinf: 0 }; // dose et tasse en dixièmes de gramme
 let editingId = null;
 
 function prefill(cafe) {
@@ -362,18 +381,20 @@ function prefill(cafe) {
   const last = shotsOf(cafe).at(-1);
   const src = rec || last;
   if (src) {
-    F.dose = Math.round(src.dose * 10); F.clics = src.clics; F.tasse = Math.round(src.tasse);
-    F.temps = rec ? 28 : src.temps;
-  } else { F.dose = 180; F.clics = 30; F.temps = 28; F.tasse = 36; }
+    F.dose = Math.round(src.dose * 10); F.clics = src.clics; F.tasse = Math.round(src.tasse * 10);
+    F.temps = rec ? 28 + (Number(last?.preinf) || 0) : src.temps;
+  } else { F.dose = 180; F.clics = 30; F.temps = 28; F.tasse = 360; }
+  F.panier = last?.panier || ''; F.puck = last?.puck || ''; F.preinf = Number(last?.preinf) || 0;
   F.gout = ''; F.note = ''; $('note').value = '';
   save('settings', S);
 }
 
 function step(field, dir) {
-  if (field === 'dose') { F.dose = clamp(F.dose + dir, 0, 300); F.tasse = Math.round(F.dose / 10 * 2); }
+  if (field === 'dose') { F.dose = clamp(F.dose + dir, 0, 300); F.tasse = F.dose * 2; }
   if (field === 'clics') F.clics = clamp(F.clics + dir, 0, 180);
   if (field === 'temps') F.temps = clamp(F.temps + dir, 1, 120);
-  if (field === 'tasse') F.tasse = clamp(F.tasse + dir, 0, 150);
+  if (field === 'tasse') F.tasse = clamp(F.tasse + dir, 0, 1500);
+  if (field === 'preinf') F.preinf = clamp(F.preinf + dir, 0, 30);
   renderForm();
 }
 
@@ -401,8 +422,15 @@ function renderForm() {
   $('vTours').textContent = `${tours(F.clics)} · ${F.clics * 16} µm`;
   $('vTemps').innerHTML = `${F.temps}<small> s</small>`;
   $('tempsRange').value = clamp(F.temps, 10, 60);
-  $('vTasse').innerHTML = `${F.tasse}<small> g</small>`;
-  const R = F.dose ? F.tasse / (F.dose / 10) : 0;
+  $('vTasse').innerHTML = `${fr(F.tasse / 10)}<small> g</small>`;
+  $('vPreinf').innerHTML = `${F.preinf}<small> s</small>`;
+  const T = timeRange({ preinf: F.preinf });
+  $('vTimeTarget').textContent = `cible ${T.lo}–${T.hi} s`;
+  $('panierChips').innerHTML = [...new Set([...S.paniers, ...(F.panier ? [F.panier] : [])])].map((n) =>
+    `<button class="chip ${n === F.panier ? 'sel' : ''}" data-panier="${esc(n)}">${esc(n)}</button>`).join('') +
+    `<button class="chip add" id="addPanier">+ Ajouter</button>`;
+  document.querySelectorAll('#puckBtns button').forEach((b) => b.classList.toggle('sel', b.dataset.puck === F.puck));
+  const R = F.dose ? F.tasse / F.dose : 0;
   $('vRatio').textContent = F.dose ? `1:${fr(R)}` : '—';
   const p = profile(cafeByName(F.cafe)?.torrefaction);
   $('vRatioHint').textContent = F.dose ? (R >= p.lo && R <= p.hi ? '✓' : `(cible 1:${fr(p.lo)}–${fr(p.hi)})`) : '';
@@ -454,6 +482,22 @@ function cafeDialog(existing) {
   d.showModal();
 }
 
+/* ---------- Ajout d'un panier ---------- */
+function panierDialog() {
+  const d = $('dlg');
+  d.innerHTML = `<h3>Nouveau panier</h3>
+    <div class="field"><div>Nom</div><input type="text" id="pNom" placeholder="Ex. VST 20 g" autocomplete="off"></div>
+    <div class="btns"><button class="secondary" id="pCancel">Annuler</button><button class="primary" id="pOk">Ajouter</button></div>`;
+  $('pCancel').onclick = () => d.close();
+  $('pOk').onclick = () => {
+    const nom = $('pNom').value.trim();
+    if (!nom) return toast('Donne un nom au panier.');
+    if (!S.paniers.includes(nom)) S.paniers.push(nom);
+    F.panier = nom; save('settings', S); d.close(); renderForm();
+  };
+  d.showModal();
+}
+
 /* ---------- Dialogue de confirmation ---------- */
 function ask({ title, body = '', ok = 'Confirmer', cancel = 'Annuler', danger = false }) {
   return new Promise((res) => {
@@ -473,14 +517,14 @@ async function onSave() {
   if (!F.cafe) return ask({ title: 'Choisis un café', body: 'Sélectionne ou ajoute un café avant d’enregistrer.', ok: 'OK', cancel: '' });
   const dose = F.dose / 10;
   if (dose <= 0) return ask({ title: 'Dose à 0 g', body: 'La dose ne peut pas être 0 g. Corrige-la avant d’enregistrer.', ok: 'OK', cancel: '' });
-  const R = F.tasse / dose, issues = [];
+  const tasse = F.tasse / 10, R = tasse / dose, issues = [];
   if (R < 1) issues.push(`Ratio 1:${fr(R)}, inférieur à 1:1.`);
   if (R > 4) issues.push(`Ratio 1:${fr(R)}, supérieur à 1:4.`);
   if (F.temps > 60) issues.push(`Temps de ${F.temps} s, au-delà de 60 s.`);
   if (issues.length && !(await ask({ title: 'Tu confirmes ?', body: `<ul>${issues.map((i) => `<li>${i}</li>`).join('')}</ul>Ces valeurs sont inhabituelles.`, ok: 'Oui, enregistrer' }))) return;
 
   const cafe = cafeByName(F.cafe);
-  const data = { cafe: F.cafe, torrefaction: cafe?.torrefaction || '', dose, tasse: F.tasse, temps: F.temps, clics: F.clics, gout: F.gout, note: $('note').value.trim() };
+  const data = { cafe: F.cafe, torrefaction: cafe?.torrefaction || '', dose, tasse, temps: F.temps, clics: F.clics, gout: F.gout, note: $('note').value.trim(), panier: F.panier, puck: F.puck, preinf: F.preinf };
 
   if (editingId) {
     const s = shots.find((x) => String(x.id) === String(editingId));
@@ -504,31 +548,32 @@ async function onSave() {
 function analyze(shot, prev) {
   const roast = roastOf(shot), P = profile(roast);
   const d = shot.dose, y = shot.tasse, t = shot.temps, c = shot.clics, R = y / d;
-  const targetY = Math.round(d * P.target);
+  const targetY = Math.round(d * P.target * 10) / 10;
+  const T = timeRange(shot), pi = T.p; // la pré-infusion décale la cible de temps
   const ratioOk = R >= P.lo && R <= P.hi;
-  const choked = (t >= 30 && R < 1.2) || (t > 35 && R < 1.5);
+  const choked = (t - pi >= 30 && R < 1.2) || (t - pi > 35 && R < 1.5);
   const out = [];
   let grind = null; // conseil de mouture principal
 
   // Temps "équivalent" : si le poids est loin de la cible, on estime la durée qu'aurait eue le shot à la cible
   let tt = t, est = false;
-  if (!choked && !ratioOk && y > 0) { tt = Math.round(PREINF + (t - PREINF) * targetY / y); est = true; }
-  const when = est ? `≈ ${tt} s pour ${targetY} g (estimé d'après ${y} g en ${t} s)` : `${t} s`;
+  if (!choked && !ratioOk && y > 0) { tt = Math.round(PREINF + pi + (t - PREINF - pi) * targetY / y); est = true; }
+  const when = est ? `≈ ${tt} s pour ${gr(targetY)} g (estimé d'après ${gr(y)} g en ${t} s)` : `${t} s`;
 
   if (choked) {
     const dl = R < 1 ? 4 : 3;
     grind = { prio: 1, param: 'la mouture', delta: dl, title: 'Shot étouffé',
-      text: `Très peu de café en tasse (${y} g en ${t} s). Mouds nettement plus gros : +3 à +4 clics → essaie ${c + dl} clics.` };
-  } else if (tt < 22) {
-    const dl = tt < 18 ? -3 : -2;
+      text: `Très peu de café en tasse (${gr(y)} g en ${t} s). Mouds nettement plus gros : +3 à +4 clics → essaie ${c + dl} clics.` };
+  } else if (tt - pi < 22) {
+    const dl = tt - pi < 18 ? -3 : -2;
     grind = { prio: 2, param: 'la mouture', delta: dl, title: `Trop rapide (${when})`,
       text: `Mouds plus fin : −2 à −3 clics → essaie ${c + dl} clics.` };
-  } else if (tt < TIME_LO) {
+  } else if (tt < T.lo) {
     grind = { prio: 2, param: 'la mouture', delta: -1, title: `Un peu rapide (${when})`, text: `Mouds un poil plus fin : −1 clic → ${c - 1} clics.` };
-  } else if (tt > 35) {
-    const dl = tt > 40 ? 3 : 2;
+  } else if (tt - pi > 35) {
+    const dl = tt - pi > 40 ? 3 : 2;
     grind = { prio: 2, param: 'la mouture', delta: dl, title: `Trop lent (${when})`, text: `Mouds plus gros : +2 à +3 clics → essaie ${c + dl} clics.` };
-  } else if (tt > TIME_HI) {
+  } else if (tt > T.hi) {
     grind = { prio: 2, param: 'la mouture', delta: 1, title: `Un peu lent (${when})`, text: `Mouds un poil plus gros : +1 clic → ${c + 1} clics.` };
   }
   if (grind && P.light && grind.delta < 0) grind.text += ' Café clair : il supporte bien une mouture fine.';
@@ -537,11 +582,11 @@ function analyze(shot, prev) {
 
   // Rendement (poids en tasse)
   let yieldAdv = null;
-  if (!choked && R > P.hi) yieldAdv = { prio: 3, param: 'le rendement', title: `Ratio trop long (1:${fr(R)})`, text: `Arrête le shot plus tôt, vise ${targetY} g en tasse.` };
-  if (!choked && R < P.lo) yieldAdv = { prio: 3, param: 'le rendement', title: `Ratio trop court (1:${fr(R)})`, text: `Laisse couler jusqu'à ${targetY} g.` };
+  if (!choked && R > P.hi) yieldAdv = { prio: 3, param: 'le rendement', title: `Ratio trop long (1:${fr(R)})`, text: `Arrête le shot plus tôt, vise ${gr(targetY)} g en tasse.` };
+  if (!choked && R < P.lo) yieldAdv = { prio: 3, param: 'le rendement', title: `Ratio trop court (1:${fr(R)})`, text: `Laisse couler jusqu'à ${gr(targetY)} g.` };
   if (yieldAdv) out.push(yieldAdv);
 
-  const timeOk = t >= TIME_LO && t <= TIME_HI;
+  const timeOk = t >= T.lo && t <= T.hi;
   // Goût
   if (shot.gout && norm(shot.gout) === 'acide') {
     if (timeOk && ratioOk) out.push({ prio: 4, param: 'la température', title: 'Acide alors que temps et ratio sont bons',
@@ -549,9 +594,9 @@ function analyze(shot, prev) {
     else if (grind && grind.delta < 0) grind.text += ' Ça corrigera aussi l’acidité.';
     else if (yieldAdv && R < P.lo) yieldAdv.text += ' Ça réduira aussi l’acidité.';
     else if (!grind && !yieldAdv) {
-      const longY = P.light ? Math.round(d * 2.4) : targetY + 2;
+      const longY = P.light ? Math.round(d * 24) / 10 : targetY + 2;
       out.push({ prio: 4, param: 'la mouture', delta: -1, title: 'Acide = sous-extrait',
-        text: `Mouds 1 clic plus fin (${c - 1} clics), ou sinon allonge le rendement à ${longY} g.${P.light ? ' Café clair : 1:2,3–2,5 est tout à fait acceptable.' : ''}` });
+        text: `Mouds 1 clic plus fin (${c - 1} clics), ou sinon allonge le rendement à ${gr(longY)} g.${P.light ? ' Café clair : 1:2,3–2,5 est tout à fait acceptable.' : ''}` });
     }
   }
   if (shot.gout && norm(shot.gout) === 'amer') {
@@ -560,15 +605,15 @@ function analyze(shot, prev) {
     else if (grind && grind.delta > 0) grind.text += ' Ça corrigera aussi l’amertume.';
     else if (yieldAdv && R > P.hi) yieldAdv.text += ' Ça réduira aussi l’amertume.';
     else if (!grind && !yieldAdv) {
-      const shortY = P.dark ? Math.round(d * 1.8) : targetY - 2;
+      const shortY = P.dark ? Math.round(d * 18) / 10 : targetY - 2;
       out.push({ prio: 4, param: 'la mouture', delta: 1, title: 'Amer = sur-extrait',
-        text: `Mouds 1 clic plus gros (${c + 1} clics), ou sinon raccourcis le rendement à ${shortY} g.${P.dark ? ' Café foncé : vise 1:1,8–2,0.' : ''}` });
+        text: `Mouds 1 clic plus gros (${c + 1} clics), ou sinon raccourcis le rendement à ${gr(shortY)} g.${P.dark ? ' Café foncé : vise 1:1,8–2,0.' : ''}` });
     }
   }
 
   // Régularité : même réglage, temps très différents → préparation du gâteau
-  const eq = (s) => { const r = ratioOf(s); return r >= P.lo && r <= P.hi ? s.temps : Math.round(PREINF + (s.temps - PREINF) * targetY / s.tasse); };
-  const same = prev.filter((s) => s.clics === c && Math.abs(s.dose - d) <= 0.3 && s.tasse > 0 && !((s.temps >= 30 && ratioOf(s) < 1.2))).slice(-2);
+  const eq = (s) => { const r = ratioOf(s); return r >= P.lo && r <= P.hi ? s.temps : Math.round(PREINF + pi + (s.temps - PREINF - pi) * targetY / s.tasse); };
+  const same = prev.filter((s) => s.clics === c && Math.abs(s.dose - d) <= 0.3 && s.tasse > 0 && (Number(s.preinf) || 0) === pi && (s.panier || '') === (shot.panier || '') && (s.puck || '') === (shot.puck || '') && !((s.temps - pi >= 30 && ratioOf(s) < 1.2))).slice(-2);
   let inconsistent = false;
   if (same.length && !choked) {
     const times = [...same.map(eq), tt];
@@ -588,7 +633,7 @@ function analyze(shot, prev) {
   const main = list.find((a) => a.param);
   const recipe = { dose: d, clics: c, tasse: targetY };
   if (main && main.delta) recipe.clics = clamp(c + main.delta, 0, 180);
-  return { R, P, ratioOk, timeOk, tt, est, list, main, recipe, inconsistent, yieldOff: !!yieldAdv };
+  return { R, P, T, ratioOk, timeOk, tt, est, list, main, recipe, inconsistent, yieldOff: !!yieldAdv };
 }
 
 const TIPS = [
@@ -625,9 +670,9 @@ function showResult(shot, prev) {
   const rStat = a.ratioOk ? '<span class="status ok">✓ Dans la cible</span>'
     : `<span class="status warn">${R > P.hi ? '▲ Trop long' : '▼ Trop court'}</span>`;
   const tStat = a.timeOk ? '<span class="status ok">✓ Dans la cible</span>'
-    : `<span class="status warn">${shot.temps > TIME_HI ? '▲ Trop lent' : '▼ Trop rapide'}</span>`;
+    : `<span class="status warn">${shot.temps > a.T.hi ? '▲ Trop lent' : '▼ Trop rapide'}</span>`;
   const only = a.main
-    ? `Ne change qu’UN paramètre au prochain shot : ${a.main.param}.${a.main.param === 'la mouture' && a.yieldOff ? ` Garde la dose à ${fr(shot.dose)} g et vise ${a.recipe.tasse} g.` : ''}`
+    ? `Ne change qu’UN paramètre au prochain shot : ${a.main.param}.${a.main.param === 'la mouture' && a.yieldOff ? ` Garde la dose à ${fr(shot.dose)} g et vise ${gr(a.recipe.tasse)} g.` : ''}`
     : 'Ne change rien : refais la même recette.';
   const rec = a.recipe;
   $('resultInner').innerHTML = `
@@ -637,8 +682,8 @@ function showResult(shot, prev) {
       ${gauge(R, 1, 3, P.lo, P.hi, a.ratioOk)}
       <div class="gscale"><span>1:1</span><span>cible 1:${fr(P.lo)}–${fr(P.hi)}</span><span>1:3</span></div>
       <div class="metric" style="margin-top:14px"><div><div class="muted small">Temps</div><div class="v">${shot.temps} s</div></div>${tStat}</div>
-      ${gauge(shot.temps, 15, 45, TIME_LO, TIME_HI, a.timeOk)}
-      <div class="gscale"><span>15 s</span><span>cible 25–30 s</span><span>45 s</span></div>
+      ${gauge(shot.temps, 15 + a.T.p, 45 + a.T.p, a.T.lo, a.T.hi, a.timeOk)}
+      <div class="gscale"><span>${15 + a.T.p} s</span><span>cible ${a.T.lo}–${a.T.hi} s${a.T.p ? ` (dont ${a.T.p} s de pré-infusion)` : ''}</span><span>${45 + a.T.p} s</span></div>
     </section>
     <div class="onlyone">${only}</div>
     <section class="card"><p class="label">Conseils</p>
@@ -648,7 +693,7 @@ function showResult(shot, prev) {
       <div class="recipe">
         <div><b>${fr(rec.dose)} g</b><span>dose</span></div>
         <div><b>${rec.clics}</b><span>clics (${tours(rec.clics)})</span></div>
-        <div><b>${rec.tasse} g</b><span>en 25–30 s</span></div>
+        <div><b>${gr(rec.tasse)} g</b><span>en ${a.T.lo}–${a.T.hi} s</span></div>
       </div>
       <button class="primary" id="applyNext">Appliquer au prochain shot</button>
     </section>
@@ -670,7 +715,7 @@ function closeResult() { $('result').classList.add('hidden'); document.body.styl
 function bestOf(list) {
   const dist = (s) => Math.abs(ratioOf(s) - 2);
   const bal = list.filter((s) => norm(s.gout) === 'equilibre');
-  const pool = bal.length ? bal : list.filter((s) => s.temps >= TIME_LO && s.temps <= TIME_HI && ratioOf(s) >= 1.5 && ratioOf(s) <= 2.6);
+  const pool = bal.length ? bal : list.filter((s) => s.temps >= timeRange(s).lo && s.temps <= timeRange(s).hi && ratioOf(s) >= 1.5 && ratioOf(s) <= 2.6);
   return pool.sort((a, b) => dist(a) - dist(b))[0];
 }
 function spark(vals, lo, hi, band) {
@@ -692,7 +737,7 @@ function renderStats() {
     return `<button class="best ${c.nom === F.cafe ? 'sel' : ''}" data-best="${esc(c.nom)}">
       <h3>${esc(c.nom)}</h3>
       <div class="muted small">Meilleur réglage${b ? ' · touche pour l’appliquer' : ''}</div>
-      <div class="reco">${b ? `<b>${b.clics} clics</b> · ${fr(b.dose)} g → ${Math.round(b.tasse)} g · ${b.temps} s` : '<span class="muted">Pas encore de shot de référence</span>'}</div>
+      <div class="reco">${b ? `<b>${b.clics} clics</b> · ${fr(b.dose)} g → ${gr(b.tasse)} g · ${b.temps} s` : '<span class="muted">Pas encore de shot de référence</span>'}</div>
       <div class="stats"><span>${n} shot${n > 1 ? 's' : ''}</span><span>${n ? Math.round(ok / n * 100) : 0} % dans la cible</span></div>
       <div class="sparks">
         <div class="spark"><div class="t"><span>Clics</span><span>${last.at(-1)?.clics ?? ''}</span></div>${spark(last.map((s) => s.clics), last.at(-1)?.clics - 2 || 0, last.at(-1)?.clics + 2 || 1)}</div>
@@ -718,8 +763,9 @@ function renderHistory() {
     const g = goutLabel[norm(s.gout).replace(/\s/g, '')] || s.gout;
     return `<div class="card shot">
       <div class="top"><b>${esc(s.cafe)}</b><span class="muted small">${dateFr(s.date)} · ${esc(s.heure)}</span></div>
-      <div class="vals"><span><span class="dot ${ok ? 'ok' : 'warn'}"></span>1:${fr(R)}</span><span>${fr(s.dose)} g → ${Math.round(s.tasse)} g</span>
-        <span>${s.temps} s</span><span>${s.clics} clics</span>${g ? `<span>${esc(g)}</span>` : ''}</div>
+      <div class="vals"><span><span class="dot ${ok ? 'ok' : 'warn'}"></span>1:${fr(R)}</span><span>${fr(s.dose)} g → ${gr(s.tasse)} g</span>
+        <span>${s.temps} s</span><span>${s.clics} clics</span>${g ? `<span>${esc(g)}</span>` : ''}
+        ${s.panier ? `<span>${esc(s.panier)}</span>` : ''}${s.puck ? `<span>${s.puck === 'oui' ? 'Avec' : 'Sans'} puck screen</span>` : ''}${Number(s.preinf) ? `<span>Pré-inf. ${s.preinf} s</span>` : ''}</div>
       ${s.note ? `<div class="note">${esc(s.note)}</div>` : ''}
       <div class="acts"><button data-edit="${esc(s.id)}">Modifier</button><button class="danger" data-del="${esc(s.id)}">Supprimer</button></div>
     </div>`;
@@ -730,7 +776,8 @@ function startEdit(id) {
   const s = shots.find((x) => String(x.id) === String(id)); if (!s) return;
   editingId = s.id;
   if (!cafeByName(s.cafe)) { cafes.push({ nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' }); saveAll(); }
-  F.cafe = s.cafe; F.dose = Math.round(s.dose * 10); F.clics = s.clics; F.temps = s.temps; F.tasse = Math.round(s.tasse);
+  F.cafe = s.cafe; F.dose = Math.round(s.dose * 10); F.clics = s.clics; F.temps = s.temps; F.tasse = Math.round(s.tasse * 10);
+  F.panier = s.panier || ''; F.puck = s.puck || ''; F.preinf = Number(s.preinf) || 0;
   F.gout = Object.keys(goutLabel).includes(norm(s.gout)) ? { acide: 'acide', equilibre: 'équilibré', amer: 'amer' }[norm(s.gout)] : '';
   $('note').value = s.note || '';
   $('editWhen').textContent = `du ${dateFr(s.date)} à ${s.heure}`;
@@ -790,7 +837,7 @@ function importCsv(file) {
     rows.forEach((r) => {
       const s = { date: get(r, 'date'), heure: get(r, 'heure'), cafe: get(r, 'cafe'), torrefaction: get(r, 'torrefaction'),
         dose: num(get(r, 'dose_g')), tasse: num(get(r, 'tasse_g')), temps: num(get(r, 'temps_s')), clics: num(get(r, 'clics_k6')),
-        gout: get(r, 'gout'), note: get(r, 'note') };
+        gout: get(r, 'gout'), note: get(r, 'note'), panier: get(r, 'panier'), puck: get(r, 'puck_screen'), preinf: num(get(r, 'preinfusion_s')) };
       if (!s.date || !s.cafe || known.has(key(s))) return;
       s.id = nextId(); shots.push(s); known.add(key(s)); added++;
       if (!cafeByName(s.cafe)) cafes.push({ nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' });
@@ -802,8 +849,8 @@ function importCsv(file) {
 }
 
 function toRow(s) {
-  return [s.id, s.date, s.heure, s.cafe, s.torrefaction || '', String(+Number(s.dose).toFixed(1)), Math.round(s.tasse),
-    ratioOf(s).toFixed(2), s.temps, s.clics, s.gout || '', s.note || ''];
+  return [s.id, s.date, s.heure, s.cafe, s.torrefaction || '', String(+Number(s.dose).toFixed(1)), String(+Number(s.tasse).toFixed(1)),
+    ratioOf(s).toFixed(2), s.temps, s.clics, s.gout || '', s.note || '', s.panier || '', s.puck || '', Number(s.preinf) || 0];
 }
 
 
@@ -831,13 +878,19 @@ $('cafeChips').addEventListener('click', (e) => {
 });
 $('editCafeBtn').onclick = () => cafeByName(F.cafe) && cafeDialog(cafeByName(F.cafe));
 $('tasteBtns').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; F.gout = F.gout === b.dataset.gout ? '' : b.dataset.gout; renderForm(); });
+$('panierChips').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'addPanier') return panierDialog();
+  F.panier = F.panier === b.dataset.panier ? '' : b.dataset.panier; renderForm();
+});
+$('puckBtns').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; F.puck = F.puck === b.dataset.puck ? '' : b.dataset.puck; renderForm(); });
 $('saveBtn').onclick = onSave;
 $('cancelEdit').onclick = () => { editingId = null; prefill(F.cafe); renderAll(); };
 $('carousel').addEventListener('click', (e) => {
   const b = e.target.closest('[data-best]'); if (!b) return;
   const name = b.dataset.best, best = bestOf(shotsOf(name));
   editingId = null; prefill(name);
-  if (best) { F.dose = Math.round(best.dose * 10); F.clics = best.clics; F.tasse = Math.round(best.tasse); F.temps = best.temps; toast('Meilleur réglage appliqué'); }
+  if (best) { F.dose = Math.round(best.dose * 10); F.clics = best.clics; F.tasse = Math.round(best.tasse * 10); F.temps = best.temps; F.panier = best.panier || ''; F.puck = best.puck || ''; F.preinf = Number(best.preinf) || 0; toast('Meilleur réglage appliqué'); }
   renderAll();
 });
 $('histFilter').addEventListener('click', (e) => { const b = e.target.closest('[data-filter]'); if (!b) return; histFilter = b.dataset.filter; renderHistory(); });
