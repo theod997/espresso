@@ -14,7 +14,7 @@ Built around a Gaggia Classic Pro and a Kingrinder K6 hand grinder, but the dial
 
 ## Features
 
-- **Fast shot logging** with big +/- buttons: coffee, dose, grinder clicks, time, yield, taste (sour / balanced / bitter), notes
+- **Fast shot logging** with big +/- buttons: coffee, dose, grind setting, time, yield, taste (sour / balanced / bitter), notes, plus optional basket, puck screen and pre-infusion time (the 25–30 s target shifts by the pre-infusion)
 - **Shot diagnosis**: ratio and time vs. target, with targets adjusted to roast level (light 1:1.8–2.5, medium 1:1.8–2.2, dark 1:1.8–2.0)
 - **One change at a time**: the app tells you which single variable to adjust (grind, yield, temperature or puck prep) and suggests a **next recipe** you can apply in one tap
 - **Smart checks**:
@@ -22,10 +22,10 @@ Built around a Gaggia Classic Pro and a Kingrinder K6 hand grinder, but the dial
   - estimates how long the shot would have taken at the target yield, so a long or short pull still gives a useful grind hint
   - sour/bitter with good time and ratio → temperature hints (warm-up, flush, purge after steaming)
   - inconsistent times at the same setting → puck prep hints (WDT, distribution, level tamp)
-- **Per-coffee dashboard**: best setting so far, % of shots on target, sparklines for clicks and ratio
+- **Per-coffee dashboard**: best setting so far, % of shots on target, sparklines for grind setting and ratio
 - **Freshness warnings** based on roast date (best 7–30 days after roasting)
 - **History** with edit/delete, **CSV export** (opens in Excel or Google Sheets) and **CSV import** (restore or move to a new phone)
-- Grinder settings shown in clicks, turns and µm (K6: 16 µm per click)
+- Several grinders: stepped (clicks, turns and µm, e.g. K6 at 16 µm per click) or stepless with a decimal setting (step 0.1, 0.25, 0.5 or 1, also used for grind advice)
 
 ## Privacy & offline
 
