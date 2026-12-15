@@ -167,6 +167,18 @@ nav.tabs button.sel { color: var(--accent); }
 /* ---------- Résultat ---------- */
 .overlay { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow-y: auto; padding: calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)); }
 .overlay .inner { max-width: 560px; margin: 0 auto; }
+/* ---------- Minuteur guidé ---------- */
+.tclock { font-size: 112px; font-weight: 800; text-align: center; font-variant-numeric: tabular-nums; line-height: 1; margin: 18px 0 6px; }
+.tclock small { font-size: 32px; color: var(--muted); }
+.tphase { text-align: center; border-radius: 18px; padding: 18px 12px; margin: 12px 0; font-size: 26px; font-weight: 800; background: var(--surface2); }
+.tphase.on { background: var(--good-bg); color: var(--good); }
+.tphase.off { background: var(--warn-bg); color: var(--warn); }
+.tphase .nx { display: block; font-size: 15px; font-weight: 600; margin-top: 6px; color: var(--muted); }
+.tsteps { list-style: none; padding: 0; margin: 8px 0 14px; }
+.tsteps li { padding: 8px 12px; border-radius: 12px; margin-bottom: 6px; background: var(--surface); border: 1px solid var(--line); font-size: 15px; }
+.tsteps li.cur { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; font-weight: 700; }
+.tsteps li.done { opacity: .5; }
+.timerbtn { width: 100%; margin-top: 12px; }
 .overlay h2 { margin: 4px 0 12px; font-size: 22px; }
 .metric { display: flex; justify-content: space-between; align-items: baseline; }
 .metric .v { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; }
@@ -256,6 +268,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
     </div>
     <input type="range" id="tempsRange" min="10" max="60" step="1" aria-label="Temps en secondes">
     <div class="rangescale"><span>10 s</span><span id="vTimeTarget">cible 25–30 s</span><span>60 s</span></div>
+    <button class="secondary timerbtn" id="openTimer">⏱ Minuteur guidé</button>
   </section>
 
   <section class="card">
@@ -326,6 +339,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
   <div class="inner" id="resultInner"></div>
 </div>
 
+<div id="timer" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Minuteur"><div class="inner" id="timerInner"></div></div>
 <dialog id="dlg"></dialog>
 <div id="toast" class="toast"></div>
 
@@ -667,6 +681,65 @@ async function onSave() {
   saveAll();
   showResult(shot, prev);
   F.gout = ''; $('note').value = ''; renderAll();
+}
+
+/* ---------- Minuteur guidé (pré-infusion par impulsion) ---------- */
+// Séquence : pompe ON de 0 à « on » s, pompe OFF jusqu'à « on + pause » s, puis pompe ON jusqu'au poids cible.
+if (!S.timer) S.timer = { on: 3, pause: 5 };
+const TM = { t0: 0, run: false, iv: 0, phase: -1, lock: null, ac: null };
+const tSteps = () => {
+  const on = S.timer.on, pz = S.timer.pause, y = gr(F.tasse / 10);
+  if (!on && !pz) return [{ from: 0, to: Infinity, on: true, label: 'Pompe ON', what: `jusqu'à ${y} g en tasse` }];
+  return [
+    { from: 0, to: on, on: true, label: 'Pompe ON', what: `pré-infusion, 0 à ${on} s` },
+    { from: on, to: on + pz, on: false, label: 'Pompe OFF', what: `pause de ${pz} s, de ${on} à ${on + pz} s` },
+    { from: on + pz, to: Infinity, on: true, label: 'Pompe ON', what: `à ${on + pz} s, jusqu'à ${y} g en tasse` },
+  ];
+};
+function beep(long) {
+  try {
+    TM.ac = TM.ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = TM.ac.createOscillator(), g = TM.ac.createGain();
+    o.frequency.value = long ? 660 : 880; o.connect(g); g.connect(TM.ac.destination);
+    g.gain.setValueAtTime(0.25, TM.ac.currentTime); o.start(); o.stop(TM.ac.currentTime + (long ? 0.5 : 0.18));
+  } catch {}
+  navigator.vibrate?.(long ? [300] : [120]);
+}
+function renderTimer() {
+  const steps = tSteps(), el = TM.run ? (performance.now() - TM.t0) / 1000 : 0;
+  const i = steps.findIndex((x) => el >= x.from && el < x.to), cur = steps[i];
+  if (TM.run && i !== TM.phase) { if (TM.phase >= 0) beep(true); TM.phase = i; }
+  const T = timeRange({ preinf: S.timer.on + S.timer.pause });
+  const left = cur.to === Infinity ? '' : `${cur.to === steps[i + 1]?.from && steps[i + 1].on ? 'Pompe ON' : 'Pompe OFF'} dans ${Math.ceil(cur.to - el)} s`;
+  $('timerInner').innerHTML = `
+    <h2>Minuteur</h2>
+    <div class="tclock">${Math.floor(el)}<small> s</small></div>
+    <div class="tphase ${TM.run ? (cur.on ? 'on' : 'off') : ''}">${TM.run ? cur.label : 'Prêt'}<span class="nx">${TM.run ? (left || `cible ${T.lo}–${T.hi} s · ${gr(F.tasse / 10)} g`) : `Lance le chrono en même temps que la pompe`}</span></div>
+    <ol class="tsteps">${steps.map((x, k) => `<li class="${TM.run && k === i ? 'cur' : TM.run && k < i ? 'done' : ''}">${k + 1}. <b>${x.label}</b> · ${x.what}</li>`).join('')}</ol>
+    ${TM.run ? '' : `<section class="card">
+      <div class="row"><div><div class="name">Pompe ON au début</div><div class="sub">secondes (0 = sans pré-infusion)</div></div>
+        <div class="stepper"><button data-tm="on:-1">−</button><div class="val">${S.timer.on}<small> s</small></div><button data-tm="on:1">+</button></div></div>
+      <div class="row"><div><div class="name">Pause pompe OFF</div><div class="sub">secondes</div></div>
+        <div class="stepper"><button data-tm="pause:-1">−</button><div class="val">${S.timer.pause}<small> s</small></div><button data-tm="pause:1">+</button></div></div>
+    </section>`}
+    <button class="primary" id="tmGo">${TM.run ? 'Stop : 36 g atteints'.replace('36', gr(F.tasse / 10)) : '▶ Démarrer'}</button>
+    <button class="secondary" id="tmClose" style="margin-top:10px">${TM.run ? 'Annuler' : 'Fermer'}</button>`;
+}
+function openTimer() { TM.run = false; TM.phase = -1; renderTimer(); $('timer').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
+function closeTimer() {
+  clearInterval(TM.iv); TM.run = false; TM.lock?.release?.(); TM.lock = null;
+  $('timer').classList.add('hidden'); document.body.style.overflow = '';
+}
+async function startTimer() {
+  beep(false); TM.t0 = performance.now(); TM.run = true; TM.phase = 0;
+  try { TM.lock = await navigator.wakeLock?.request('screen'); } catch {}
+  TM.iv = setInterval(renderTimer, 200); renderTimer();
+}
+function stopTimer() {
+  const el = Math.round((performance.now() - TM.t0) / 1000);
+  closeTimer(); beep(false);
+  F.temps = clamp(el, 1, 120); F.preinf = clamp(S.timer.on + S.timer.pause, 0, 30);
+  renderForm(); toast(`${el} s enregistrées (dont ${F.preinf} s de pré-infusion). Pèse la tasse et valide.`);
 }
 
 /* =====================================================================
@@ -1124,6 +1197,13 @@ $('moulinChips').addEventListener('click', (e) => {
 });
 $('puckBtns').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; F.puck = F.puck === b.dataset.puck ? '' : b.dataset.puck; renderForm(); });
 $('saveBtn').onclick = onSave;
+$('openTimer').onclick = openTimer;
+$('timerInner').addEventListener('click', (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.tm) { const [k, d] = b.dataset.tm.split(':'); S.timer[k] = clamp(S.timer[k] + +d, 0, 30); save('settings', S); return renderTimer(); }
+  if (b.id === 'tmGo') return TM.run ? stopTimer() : startTimer();
+  if (b.id === 'tmClose') closeTimer();
+});
 $('cancelEdit').onclick = () => { editingId = null; prefill(F.cafe); renderAll(); };
 $('carousel').addEventListener('click', (e) => {
   const b = e.target.closest('[data-best]'); if (!b) return;
