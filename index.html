@@ -179,6 +179,11 @@ nav.tabs button.sel { color: var(--accent); }
 .tsteps li.cur { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; font-weight: 700; }
 .tsteps li.done { opacity: .5; }
 .timerbtn { width: 100%; margin-top: 12px; }
+.recobox { margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--surface2); }
+.recobox .recipe { margin: 8px 0; }
+.recobox .recipe div { background: var(--surface); }
+.recobox .why { font-size: 14px; margin: 4px 0; }
+.recobox .applied { font-size: 13px; color: var(--good); font-weight: 600; text-align: center; padding-top: 4px; }
 .overlay h2 { margin: 4px 0 12px; font-size: 22px; }
 .metric { display: flex; justify-content: space-between; align-items: baseline; }
 .metric .v { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; }
@@ -245,6 +250,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
     <p class="label">Café</p>
     <div id="cafeChips" class="chips"></div>
     <button id="editCafeBtn" class="linkbtn">Modifier ce café</button>
+    <div id="recoBox"></div>
   </section>
 
   <section class="card">
@@ -435,12 +441,12 @@ function grindModel(cafe, moulin) {
   const n = pts.length, mx = pts.reduce((a, q) => a + q.x, 0) / n, my = pts.reduce((a, q) => a + q.y, 0) / n;
   const sxx = pts.reduce((a, q) => a + (q.x - mx) ** 2, 0), sxy = pts.reduce((a, q) => a + (q.x - mx) * (q.y - my), 0);
   const b = sxy / sxx; // secondes par pas (négatif : plus gros = plus rapide)
-  if (!(b < -0.3 && b > -10)) return null; // relation incohérente : on n'en tire rien
+  if (!(b < -0.5 && b > -10)) return null; // relation incohérente : on n'en tire rien
   return { b, n, M, pts, a: my - b * mx };
 }
 const MID = (TIME_LO + TIME_HI) / 2;
 // Réglage conseillé pour viser le milieu de la cible, à partir d'un shot de référence
-const modelSteps = (m, s) => clamp(Math.round((MID - (eqTime(s) - (Number(s.preinf) || 0))) / m.b), -5, 5);
+const modelSteps = (m, s) => clamp(Math.round((MID - (eqTime(s) - (Number(s.preinf) || 0))) / m.b), -3, 3); // pas plus de 3 crans d'un coup
 const shotsOf = (cafe) => shots.filter((s) => s.cafe === cafe).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
 /* =====================================================================
@@ -453,13 +459,14 @@ function prefill(cafe) {
   F.cafe = cafe; S.cafe = cafe;
   const rec = next[cafe];
   const last = shotsOf(cafe).at(-1);
-  const src = rec || last;
+  const pl = !rec && last ? planFor(cafe) : null;
+  const src = rec || pl?.recipe || last;
   if (src) {
     F.dose = Math.round(src.dose * 10); F.clics = src.clics; F.tasse = Math.round(src.tasse * 10);
     F.temps = rec ? 28 + (Number(last?.preinf) || 0) : src.temps;
-  } else { F.dose = 180; F.clics = 30; F.temps = 28; F.tasse = 360; }
+  } else { F.dose = 180; F.temps = 28; F.tasse = Math.round(180 * profile(cafeByName(cafe)?.torrefaction).target); }
   F.panier = last?.panier || ''; F.puck = last?.puck || ''; F.preinf = Number(last?.preinf) || 0;
-  F.moulin = moulinOf(rec?.moulin || last?.moulin || S.moulin).nom;
+  F.moulin = moulinOf(rec?.moulin || pl?.recipe.moulin || last?.moulin || S.moulin).nom;
   F.gout = ''; F.note = ''; $('note').value = '';
   save('settings', S);
 }
@@ -486,12 +493,35 @@ function bindRepeat(btn, fn) {
   btn.addEventListener('click', (e) => { if (e.detail === 0) fn(); }); // clavier
 }
 
+// Recette conseillée pour le café choisi (affichée sous les puces café)
+function recoFor(cafe) {
+  if (!cafe) return null;
+  const list = shotsOf(cafe), P = profile(cafeByName(cafe)?.torrefaction), M = moulinOf(S.moulin);
+  if (!list.length) {
+    const base = P.light ? 'Café clair : commence un peu plus fin et accepte un ratio jusqu’à 1:2,5.' : P.dark ? 'Café foncé : commence un peu plus gros et vise 1:1,8–2,0.' : 'Café moyen : vise 1:2.';
+    return { recipe: { dose: 18, clics: F.clics, tasse: Math.round(18 * P.target * 10) / 10, moulin: M.nom }, why: `Premier shot de ce café. ${base} Garde ton réglage actuel, l’app ajustera après ce shot.`, tips: [] };
+  }
+  const pl = planFor(cafe), rec = next[cafe];
+  if (rec) return { recipe: { ...pl.recipe, ...rec }, why: rec.why ? `conseil de ton dernier shot. ${rec.why}` : 'conseil de ton dernier shot.', tips: [pl.tasteTip].filter(Boolean) };
+  return { recipe: pl.recipe, why: pl.why, tips: [pl.tasteTip].filter(Boolean) };
+}
+function recoHtml() {
+  const r = recoFor(F.cafe); if (!r) return '';
+  const M = moulinOf(r.recipe.moulin), x = r.recipe;
+  const applied = Math.round(x.dose * 10) === F.dose && x.clics === F.clics && Math.round(x.tasse * 10) === F.tasse && M.nom === F.moulin;
+  return `<div class="recobox"><p class="label" style="margin:0">Recette conseillée</p>
+    <div class="recipe"><div><b>${fr(x.dose)} g</b><span>dose</span></div><div><b>${gNum(M, x.clics)}</b><span>${stepless(M) ? esc(M.nom) : 'clics'}</span></div><div><b>${gr(x.tasse)} g</b><span>en tasse</span></div></div>
+    <div class="why">${esc(r.why.charAt(0).toUpperCase() + r.why.slice(1))}</div>${r.tips.map((t) => `<div class="why muted">${esc(t)}</div>`).join('')}
+    ${applied ? '<div class="applied">✓ Déjà appliquée au formulaire</div>' : '<button class="secondary" id="applyReco" style="margin-top:6px">Appliquer cette recette</button>'}</div>`;
+}
+
 function renderForm() {
   $('cafeChips').innerHTML = cafes.map((c) =>
     `<button class="chip ${c.nom === F.cafe ? 'sel' : ''}" data-cafe="${esc(c.nom)}">${esc(c.nom)}</button>`).join('') +
     `<button class="chip add" id="addCafe">+ Ajouter un café</button>`;
   $('editCafeBtn').classList.toggle('hidden', !cafeByName(F.cafe));
   $('editCafeBtn').textContent = `Modifier « ${F.cafe} »`;
+  $('recoBox').innerHTML = editingId ? '' : recoHtml();
   $('vDose').innerHTML = `${fr(F.dose / 10)}<small> g</small>`;
   const M = moulinOf(F.moulin);
   $('vClics').innerHTML = stepless(M) ? gNum(M, F.clics) : `${F.clics}<small> clics</small>`;
@@ -910,7 +940,7 @@ function showResult(shot, prev) {
     <button class="secondary" id="closeResult">Fermer</button>
     <p class="tip">${esc(pickTip(shot, a))}</p>`;
   $('applyNext').onclick = () => {
-    next[shot.cafe] = { dose: rec.dose, clics: rec.clics, tasse: rec.tasse, moulin: rec.moulin }; save('next', next);
+    next[shot.cafe] = { dose: rec.dose, clics: rec.clics, tasse: rec.tasse, moulin: rec.moulin, why: a.main ? `${a.main.title} : ${a.main.text}` : 'shot dans la cible, même recette.' }; save('next', next);
     prefill(shot.cafe); closeResult(); renderAll(); toast('Recette appliquée');
   };
   $('closeResult').onclick = closeResult;
@@ -986,7 +1016,7 @@ function planFor(cafe) {
   if (balanced && inTarget(best)) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
   else if (model) { const st = modelSteps(model, last); clics = gAdd(M, last.clics, st); why = `d'après ${model.n} shots, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s : ${st ? gDelta(M, st) + ' depuis ton dernier shot' : 'ton dernier réglage est déjà bon'}.`; }
   else if (best) { clics = best.clics; why = 'ton shot le plus proche de la cible.'; }
-  else { const a = analyze(last, list.slice(0, -1)); clics = a.recipe.clics; why = 'le conseil de ton dernier shot.'; }
+  else { const a = analyze(last, list.slice(0, -1)); clics = a.recipe.clics; why = a.main ? `${a.main.title}. ${a.main.text}` : 'ton dernier shot était dans la cible, refais-le.'; }
   const dist = tasteDist(list.slice(-8));
   let tasteTip = '';
   if (dist.n >= 3 && dist.acide / dist.n >= 0.5) tasteTip = 'Tes derniers shots sont souvent acides : vise un rendement un peu plus long (+2 g) ou une eau plus chaude.';
@@ -1198,6 +1228,12 @@ $('moulinChips').addEventListener('click', (e) => {
 $('puckBtns').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; F.puck = F.puck === b.dataset.puck ? '' : b.dataset.puck; renderForm(); });
 $('saveBtn').onclick = onSave;
 $('openTimer').onclick = openTimer;
+$('recoBox').addEventListener('click', (e) => {
+  if (e.target.id !== 'applyReco') return;
+  const x = recoFor(F.cafe)?.recipe; if (!x) return;
+  F.dose = Math.round(x.dose * 10); F.clics = x.clics; F.tasse = Math.round(x.tasse * 10); F.moulin = moulinOf(x.moulin).nom;
+  renderForm(); toast('Recette appliquée');
+});
 $('timerInner').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.tm) { const [k, d] = b.dataset.tm.split(':'); S.timer[k] = clamp(S.timer[k] + +d, 0, 30); save('settings', S); return renderTimer(); }
@@ -1227,7 +1263,7 @@ $('tabBtnAna').onclick = () => showTab('ana');
 $('anaList').addEventListener('click', (e) => {
   const b = e.target.closest('[data-plan]'); if (!b) return;
   const c = b.dataset.plan, pl = planFor(c); if (!pl) return;
-  next[c] = pl.recipe; save('next', next); editingId = null; prefill(c); renderAll(); showTab('shot'); toast('Recette prête pour le prochain shot');
+  next[c] = { ...pl.recipe, why: pl.why }; save('next', next); editingId = null; prefill(c); renderAll(); showTab('shot'); toast('Recette prête pour le prochain shot');
 });
 
 prefill(cafeByName(S.cafe) ? S.cafe : cafes[0]?.nom || '');
