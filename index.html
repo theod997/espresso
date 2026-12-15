@@ -436,17 +436,29 @@ function eqTime(s) {
 function grindModel(cafe, moulin) {
   const M = moulinOf(moulin), pas = gPas(M);
   const pts = shotsOf(cafe).filter((s) => moulinOf(s.moulin).nom === M.nom && s.dose > 0 && s.tasse > 0 && !isChoked(s)).slice(-12)
-    .map((s) => ({ x: s.clics / pas, y: eqTime(s) - (Number(s.preinf) || 0), s }));
+    .map((s) => ({ x: s.clics / pas, y: eqTime(s) - (Number(s.preinf) || 0), d: dayNum(s.date), s }));
   if (pts.length < 3 || new Set(pts.map((q) => q.x)).size < 2) return null;
-  const n = pts.length, mx = pts.reduce((a, q) => a + q.x, 0) / n, my = pts.reduce((a, q) => a + q.y, 0) / n;
-  const sxx = pts.reduce((a, q) => a + (q.x - mx) ** 2, 0), sxy = pts.reduce((a, q) => a + (q.x - mx) * (q.y - my), 0);
-  const b = sxy / sxx; // secondes par pas (négatif : plus gros = plus rapide)
+  const n = pts.length, avg = (f) => pts.reduce((a, q) => a + f(q), 0) / n;
+  const mx = avg((q) => q.x), my = avg((q) => q.y), md = avg((q) => q.d);
+  const S2 = (f, g) => pts.reduce((a, q) => a + (f(q) - avg(f)) * (g(q) - avg(g)), 0);
+  const X = (q) => q.x, Yv = (q) => q.y, D = (q) => q.d;
+  const sxx = S2(X, X), sxy = S2(X, Yv), sdd = S2(D, D), sxd = S2(X, D), sdy = S2(D, Yv);
+  let b = sxy / sxx, c = 0; // b : secondes par pas (négatif : plus gros = plus rapide) ; c : secondes par jour (vieillissement)
+  // Évolution dans le temps : seulement si au moins 4 shots sur 3 jours ou plus, et dates pas confondues avec les réglages
+  const det = sxx * sdd - sxd * sxd;
+  if (n >= 4 && Math.max(...pts.map(D)) - Math.min(...pts.map(D)) >= 3 && det > 0.15 * sxx * sdd) {
+    const b2 = (sxy * sdd - sdy * sxd) / det, c2 = (sdy * sxx - sxy * sxd) / det;
+    if (b2 < -0.5 && b2 > -10 && Math.abs(c2) < 3) { b = b2; c = c2; }
+  }
   if (!(b < -0.5 && b > -10)) return null; // relation incohérente : on n'en tire rien
-  return { b, n, M, pts, a: my - b * mx };
+  return { b, c, n, M, pts, a: my - b * mx, days: Math.max(...pts.map(D)) - Math.min(...pts.map(D)) };
 }
+const dayNum = (d) => Math.round(new Date((d || today()) + 'T12:00') / 864e5);
 const MID = (TIME_LO + TIME_HI) / 2;
 // Réglage conseillé pour viser le milieu de la cible, à partir d'un shot de référence
-const modelSteps = (m, s) => clamp(Math.round((MID - (eqTime(s) - (Number(s.preinf) || 0))) / m.b), -3, 3); // pas plus de 3 crans d'un coup
+// en tenant compte de l'évolution du café depuis ce shot (c secondes par jour)
+const modelSteps = (m, s) => clamp(Math.round((MID - (eqTime(s) - (Number(s.preinf) || 0) + m.c * (dayNum(today()) - dayNum(s.date)))) / m.b), -3, 3); // pas plus de 3 crans d'un coup
+const driftText = (m) => { const w = m.c * 7; return Math.abs(w) < 1 ? '' : `ce café ${w < 0 ? 'accélère' : 'ralentit'} d’environ ${fr(Math.abs(w))} s par semaine${w < 0 ? ' (il vieillit)' : ''}, soit ${gDelta(m.M, w < 0 ? -1 : 1)} tous les ${Math.max(1, Math.round(7 * Math.abs(m.b / w)))} jours environ`; };
 const shotsOf = (cafe) => shots.filter((s) => s.cafe === cafe).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
 /* =====================================================================
@@ -1013,8 +1025,8 @@ function planFor(cafe) {
   const d = (best || last).dose, ty = Math.round(d * P.target * 10) / 10;
   const balanced = best && goutKey(best) === 'equilibre';
   let clics = last.clics, why;
-  if (balanced && inTarget(best)) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
-  else if (model) { const st = modelSteps(model, last); clics = gAdd(M, last.clics, st); why = `d'après ${model.n} shots, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s : ${st ? gDelta(M, st) + ' depuis ton dernier shot' : 'ton dernier réglage est déjà bon'}.`; }
+  if (balanced && inTarget(best) && !model) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
+  else if (model) { const st = modelSteps(model, last); clics = gAdd(M, last.clics, st); why = `d'après ${model.n} shots, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s${driftText(model) ? ' et ' + driftText(model) : ''} : ${st ? gDelta(M, st) + ' depuis ton dernier shot' : 'ton dernier réglage est déjà bon'}.`; }
   else if (best) { clics = best.clics; why = 'ton shot le plus proche de la cible.'; }
   else { const a = analyze(last, list.slice(0, -1)); clics = a.recipe.clics; why = a.main ? `${a.main.title}. ${a.main.text}` : 'ton dernier shot était dans la cible, refais-le.'; }
   const dist = tasteDist(list.slice(-8));
@@ -1058,6 +1070,9 @@ function renderAnalysis() {
     const age = c?.date ? Math.floor((Date.now() - new Date(c.date + 'T12:00')) / 864e5) : null;
     const insights = [];
     if (pl.model) insights.push(`Sensibilité apprise : ${gDelta(M, 1)} ≈ ${fr(-pl.model.b)} s (sur ${pl.model.n} shots).`);
+    if (pl.model && driftText(pl.model)) insights.push(`Évolution dans le temps : ${driftText(pl.model)}.`);
+    else if (pl.model && pl.model.days >= 3 && pl.model.n >= 4) insights.push('Évolution dans le temps : pas de dérive nette pour l’instant, le café reste stable.');
+    else if (pl.model) insights.push('Évolution dans le temps : il faut au moins 4 shots sur 3 jours pour la mesurer.');
     else insights.push(`Varie un peu la mouture (au moins 2 réglages, 3 shots) pour que l’app apprenne la sensibilité de ton ${esc(M.nom)} sur ce café.`);
     const consist = list.filter((s) => !isChoked(s)).slice(-6);
     if (consist.length >= 4) {
@@ -1073,6 +1088,8 @@ function renderAnalysis() {
       <div class="kpis"><div><b>${list.length}</b><span>shots</span></div><div><b>${Math.round(ok / list.length * 100)} %</b><span>dans la cible</span></div><div><b>${okRecent}/${recent.length}</b><span>5 derniers</span></div></div>
       ${tasteBar(d)}
       ${scatter(pl.model, list, M)}
+      ${pl.model && pl.model.n >= 4 ? (() => { const ref = pl.model.pts.at(-1).x, v = pl.model.pts.map((q) => Math.round(q.y - pl.model.b * (q.x - ref)));
+        return `<div class="spark" style="margin-top:8px"><div class="t"><span>Temps à réglage constant (${gSet(M, ref * gPas(M))}), shot après shot</span><span>${v.at(-1)} s</span></div>${spark(v, TIME_LO - 3, TIME_HI + 3, [TIME_LO, TIME_HI])}</div>`; })() : ''}
       ${insights.map((x) => `<div class="insight">${x}</div>`).join('')}
       <p class="label" style="margin-top:12px">Prochain shot conseillé</p>
       <div class="recipe"><div><b>${fr(r.dose)} g</b><span>dose</span></div><div><b>${gNum(M, r.clics)}</b><span>${stepless(M) ? 'réglage' : 'clics'}</span></div><div><b>${gr(r.tasse)} g</b><span>en tasse</span></div></div>
