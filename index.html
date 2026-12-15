@@ -129,9 +129,22 @@ textarea, input[type=text], input[type=date] {
 
 /* ---------- Onglets ---------- */
 nav.tabs {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: 1fr 1fr;
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: 1fr 1fr 1fr;
   background: var(--surface); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom);
 }
+.an h3 { margin: 0 0 2px; font-size: 17px; }
+.an .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; text-align: center; margin: 10px 0; }
+.an .kpis div { background: var(--surface2); border-radius: 12px; padding: 8px 4px; }
+.an .kpis b { display: block; font-size: 18px; }
+.an .kpis span { font-size: 12px; color: var(--muted); }
+.tbar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--track); margin: 4px 0 2px; }
+.tbar i { display: block; height: 100%; }
+.insight { font-size: 14px; margin: 6px 0; padding-left: 12px; border-left: 3px solid var(--accent); }
+.scatter svg { display: block; width: 100%; aspect-ratio: 2 / 1; height: auto; max-height: 170px; }
+.scatter .ax { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+.rtable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.rtable td, .rtable th { padding: 6px 4px; text-align: left; border-bottom: 1px solid var(--line); }
+.rtable th { font-size: 12px; color: var(--muted); font-weight: 600; }
 nav.tabs button { border: 0; background: none; height: 64px; font-size: 15px; font-weight: 600; color: var(--muted); }
 nav.tabs button span { display: block; font-size: 20px; line-height: 1.1; }
 nav.tabs button.sel { color: var(--accent); }
@@ -297,8 +310,14 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
   <div id="histList"></div>
 </main>
 
+<!-- ============ Onglet Analyse ============ -->
+<main id="tabAna" class="hidden">
+  <div id="anaList"></div>
+</main>
+
 <nav class="tabs">
   <button id="tabBtnShot" class="sel"><span>☕</span>Shot</button>
+  <button id="tabBtnAna"><span>📈</span>Analyse</button>
   <button id="tabBtnHist"><span>☰</span>Historique</button>
 </nav>
 
@@ -384,6 +403,30 @@ function profile(roast) {
 const cafeByName = (n) => cafes.find((c) => c.nom === n);
 const roastOf = (shot) => shot.torrefaction || cafeByName(shot.cafe)?.torrefaction || 'moyenne';
 const inTarget = (s) => { const p = profile(roastOf(s)), R = ratioOf(s); const T = timeRange(s); return R >= p.lo && R <= p.hi && s.temps >= T.lo && s.temps <= T.hi; };
+const isChoked = (s) => { const pi = Number(s.preinf) || 0, R = ratioOf(s); return (s.temps - pi >= 30 && R < 1.2) || (s.temps - pi > 35 && R < 1.5); };
+// Temps qu'aurait eu le shot au rendement cible (si le poids en tasse est hors cible), pré-infusion comprise
+function eqTime(s) {
+  const P = profile(roastOf(s)), R = ratioOf(s), pi = Number(s.preinf) || 0;
+  if ((R >= P.lo && R <= P.hi) || !(s.tasse > 0)) return s.temps;
+  const ty = s.dose * P.target;
+  return Math.round(PREINF + pi + (s.temps - PREINF - pi) * ty / s.tasse);
+}
+// Apprend sur l'historique d'un café (même moulin) combien de secondes change un pas de mouture.
+// Régression linéaire temps (hors pré-infusion, ramené au rendement cible) ~ réglage, sur les 12 derniers shots.
+function grindModel(cafe, moulin) {
+  const M = moulinOf(moulin), pas = gPas(M);
+  const pts = shotsOf(cafe).filter((s) => moulinOf(s.moulin).nom === M.nom && s.dose > 0 && s.tasse > 0 && !isChoked(s)).slice(-12)
+    .map((s) => ({ x: s.clics / pas, y: eqTime(s) - (Number(s.preinf) || 0), s }));
+  if (pts.length < 3 || new Set(pts.map((q) => q.x)).size < 2) return null;
+  const n = pts.length, mx = pts.reduce((a, q) => a + q.x, 0) / n, my = pts.reduce((a, q) => a + q.y, 0) / n;
+  const sxx = pts.reduce((a, q) => a + (q.x - mx) ** 2, 0), sxy = pts.reduce((a, q) => a + (q.x - mx) * (q.y - my), 0);
+  const b = sxy / sxx; // secondes par pas (négatif : plus gros = plus rapide)
+  if (!(b < -0.3 && b > -10)) return null; // relation incohérente : on n'en tire rien
+  return { b, n, M, pts, a: my - b * mx };
+}
+const MID = (TIME_LO + TIME_HI) / 2;
+// Réglage conseillé pour viser le milieu de la cible, à partir d'un shot de référence
+const modelSteps = (m, s) => clamp(Math.round((MID - (eqTime(s) - (Number(s.preinf) || 0))) / m.b), -5, 5);
 const shotsOf = (cafe) => shots.filter((s) => s.cafe === cafe).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
 /* =====================================================================
@@ -661,6 +704,15 @@ function analyze(shot, prev) {
   } else if (tt > T.hi) {
     grind = { prio: 2, param: 'la mouture', delta: 1, title: `Un peu lent (${when})`, text: `Mouds un poil plus gros : ${gDelta(M, 1)} → ${gSet(M, gAdd(M, c, 1))}.` };
   }
+  // Historique : si on a appris la sensibilité du moulin pour ce café, on chiffre le réglage plus précisément
+  const model = choked ? null : grindModel(shot.cafe, shot.moulin);
+  if (grind && model) {
+    const st = modelSteps(model, shot);
+    if (st && Math.sign(st) === Math.sign(grind.delta)) {
+      grind.delta = st; grind.learned = true;
+      grind.text = `D'après tes ${model.n} shots de ce café, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s plus rapide. Pour viser ${T.lo + 2}–${T.hi - 2} s : ${gDelta(M, st)} → ${gSet(M, gAdd(M, c, st))}.`;
+    }
+  }
   if (grind && P.light && grind.delta < 0) grind.text += ' Café clair : il supporte bien une mouture fine.';
   if (grind && P.dark && grind.delta > 0) grind.text += ' Café foncé : il préfère une mouture plus grosse.';
   if (grind) out.push(grind);
@@ -718,7 +770,7 @@ function analyze(shot, prev) {
   const main = list.find((a) => a.param);
   const recipe = { dose: d, clics: c, tasse: targetY, moulin: M.nom };
   if (main && main.delta) recipe.clics = gAdd(M, c, main.delta);
-  return { M, R, P, T, ratioOk, timeOk, tt, est, list, main, recipe, inconsistent, yieldOff: !!yieldAdv };
+  return { model, M, R, P, T, ratioOk, timeOk, tt, est, list, main, recipe, inconsistent, yieldOff: !!yieldAdv };
 }
 
 const TIPS = [
@@ -835,6 +887,100 @@ function renderStats() {
 }
 
 /* =====================================================================
+   6 bis. Analyse par café et par type de torréfaction
+   ===================================================================== */
+const goutKey = (s) => norm(s.gout).replace(/\s/g, '');
+function tasteDist(list) {
+  const t = { acide: 0, equilibre: 0, amer: 0 };
+  list.forEach((s) => { const k = goutKey(s); if (k in t) t[k]++; });
+  return { ...t, n: t.acide + t.equilibre + t.amer };
+}
+function tasteBar(d) {
+  if (!d.n) return '<div class="muted small">Pas encore de goût noté</div>';
+  const w = (k) => (d[k] / d.n * 100).toFixed(0);
+  return `<div class="tbar"><i style="width:${w('acide')}%;background:var(--warn)"></i><i style="width:${w('equilibre')}%;background:var(--good)"></i><i style="width:${w('amer')}%;background:var(--bad)"></i></div>
+    <div class="muted small">Acide ${d.acide} · Équilibré ${d.equilibre} · Amer ${d.amer}</div>`;
+}
+// Meilleur plan pour le prochain shot d'un café, d'après tout son historique
+function planFor(cafe) {
+  const list = shotsOf(cafe); if (!list.length) return null;
+  const last = list.at(-1), M = moulinOf(last.moulin), P = profile(roastOf(last));
+  const best = bestOf(list.filter((s) => moulinOf(s.moulin).nom === M.nom));
+  const model = grindModel(cafe, M.nom);
+  const d = (best || last).dose, ty = Math.round(d * P.target * 10) / 10;
+  const balanced = best && goutKey(best) === 'equilibre';
+  let clics = last.clics, why;
+  if (balanced && inTarget(best)) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
+  else if (model) { const st = modelSteps(model, last); clics = gAdd(M, last.clics, st); why = `d'après ${model.n} shots, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s : ${st ? gDelta(M, st) + ' depuis ton dernier shot' : 'ton dernier réglage est déjà bon'}.`; }
+  else if (best) { clics = best.clics; why = 'ton shot le plus proche de la cible.'; }
+  else { const a = analyze(last, list.slice(0, -1)); clics = a.recipe.clics; why = 'le conseil de ton dernier shot.'; }
+  const dist = tasteDist(list.slice(-8));
+  let tasteTip = '';
+  if (dist.n >= 3 && dist.acide / dist.n >= 0.5) tasteTip = 'Tes derniers shots sont souvent acides : vise un rendement un peu plus long (+2 g) ou une eau plus chaude.';
+  if (dist.n >= 3 && dist.amer / dist.n >= 0.5) tasteTip = 'Tes derniers shots sont souvent amers : rendement un peu plus court (−2 g) et purge bien après la vapeur.';
+  return { M, model, why, tasteTip, recipe: { dose: d, clics, tasse: ty, moulin: M.nom } };
+}
+function scatter(model, list, M) {
+  const pts = list.filter((s) => moulinOf(s.moulin).nom === M.nom && s.dose > 0 && s.tasse > 0).slice(-20)
+    .map((s) => ({ x: s.clics, y: eqTime(s) - (Number(s.preinf) || 0), ok: inTarget(s), ch: isChoked(s) }));
+  if (pts.length < 2) return '';
+  const xs = pts.map((q) => q.x), ys = pts.map((q) => clamp(q.y, 10, 50));
+  const x0 = Math.min(...xs) - gPas(M), x1 = Math.max(...xs) + gPas(M), y0 = Math.min(15, ...ys), y1 = Math.max(40, ...ys);
+  const X = (v) => 12 + (v - x0) / (x1 - x0) * 176, Y = (v) => 96 - (v - y0) / (y1 - y0) * 90;
+  const band = `<rect x="0" width="200" y="${Y(TIME_HI).toFixed(1)}" height="${(Y(TIME_LO) - Y(TIME_HI)).toFixed(1)}" fill="var(--zone)" opacity=".7"/>`;
+  const line = model ? `<line x1="${X(x0)}" y1="${Y(model.a + model.b * x0 / gPas(M)).toFixed(1)}" x2="${X(x1)}" y2="${Y(model.a + model.b * x1 / gPas(M)).toFixed(1)}" stroke="var(--accent)" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>` : '';
+  const dots = pts.map((q, i) => `<circle cx="${X(q.x).toFixed(1)}" cy="${Y(clamp(q.y, 10, 50)).toFixed(1)}" r="${i === pts.length - 1 ? 2.6 : 1.8}" fill="var(--${q.ch ? 'bad' : q.ok ? 'good' : 'warn'})"/>`).join('');
+  return `<div class="scatter"><div class="muted small">Temps (hors pré-infusion, ramené à 1:2) selon la mouture</div>
+    <svg viewBox="0 0 200 100" preserveAspectRatio="none">${band}${line}${dots}</svg>
+    <div class="ax"><span>${gNum(M, x0)} (fin)</span><span>${stepless(M) ? 'réglage' : 'clics'}</span><span>${gNum(M, x1)} (gros)</span></div></div>`;
+}
+function renderAnalysis() {
+  if (!shots.length) { $('anaList').innerHTML = '<div class="empty">Enregistre quelques shots : l’analyse apparaîtra ici.</div>'; return; }
+  // Par type de torréfaction
+  const groups = ['claire', 'moyenne', 'foncee'].map((r) => {
+    const list = shots.filter((s) => norm(roastOf(s)) === r); if (!list.length) return '';
+    const ok = list.filter(inTarget).length, d = tasteDist(list);
+    const avgR = list.reduce((a, s) => a + ratioOf(s), 0) / list.length, avgT = Math.round(list.reduce((a, s) => a + s.temps, 0) / list.length);
+    return `<tr><td>${roastLabel[r][0].toUpperCase() + roastLabel[r].slice(1)}</td><td>${list.length}</td><td>${Math.round(ok / list.length * 100)} %</td><td>1:${fr(avgR)}</td><td>${avgT} s</td><td>${d.n ? Math.round(d.equilibre / d.n * 100) + ' %' : '—'}</td></tr>`;
+  }).join('');
+  const roastCard = `<section class="card"><p class="label">Par type de torréfaction</p>
+    <table class="rtable"><tr><th>Type</th><th>Shots</th><th>Cible</th><th>Ratio</th><th>Temps</th><th>Équil.</th></tr>${groups}</table></section>`;
+  // Par café
+  const names = [...new Set([...cafes.map((c) => c.nom), ...shots.map((s) => s.cafe)])].filter((n) => shotsOf(n).length);
+  const cards = names.map((nom) => {
+    const list = shotsOf(nom), c = cafeByName(nom), pl = planFor(nom), M = pl.M;
+    const ok = list.filter(inTarget).length, d = tasteDist(list);
+    const recent = list.slice(-5), okRecent = recent.filter(inTarget).length;
+    const trend = list.length >= 6 ? (okRecent / recent.length > ok / list.length + 0.1 ? 'en progrès' : okRecent / recent.length < ok / list.length - 0.1 ? 'en baisse' : 'stable') : '';
+    const age = c?.date ? Math.floor((Date.now() - new Date(c.date + 'T12:00')) / 864e5) : null;
+    const insights = [];
+    if (pl.model) insights.push(`Sensibilité apprise : ${gDelta(M, 1)} ≈ ${fr(-pl.model.b)} s (sur ${pl.model.n} shots).`);
+    else insights.push(`Varie un peu la mouture (au moins 2 réglages, 3 shots) pour que l’app apprenne la sensibilité de ton ${esc(M.nom)} sur ce café.`);
+    const consist = list.filter((s) => !isChoked(s)).slice(-6);
+    if (consist.length >= 4) {
+      const byG = {}; consist.forEach((s) => (byG[s.clics] = byG[s.clics] || []).push(eqTime(s)));
+      const spread = Math.max(0, ...Object.values(byG).filter((v) => v.length > 1).map((v) => Math.max(...v) - Math.min(...v)));
+      if (spread >= 6) insights.push(`Au même réglage, jusqu’à ${spread} s d’écart : soigne la préparation (WDT, tassage à plat).`);
+    }
+    if (age !== null && age > 30) insights.push(`Café torréfié il y a ${age} jours : il s’évente, les shots vont accélérer, mouds un peu plus fin.`);
+    if (pl.tasteTip) insights.push(pl.tasteTip);
+    const r = pl.recipe;
+    return `<section class="card an">
+      <h3>${esc(nom)}</h3><div class="muted small">Torréfaction ${esc(roastOf(list.at(-1)))}${age !== null ? ` · ${age} j` : ''} · ${esc(M.nom)}${trend ? ` · ${trend}` : ''}</div>
+      <div class="kpis"><div><b>${list.length}</b><span>shots</span></div><div><b>${Math.round(ok / list.length * 100)} %</b><span>dans la cible</span></div><div><b>${okRecent}/${recent.length}</b><span>5 derniers</span></div></div>
+      ${tasteBar(d)}
+      ${scatter(pl.model, list, M)}
+      ${insights.map((x) => `<div class="insight">${x}</div>`).join('')}
+      <p class="label" style="margin-top:12px">Prochain shot conseillé</p>
+      <div class="recipe"><div><b>${fr(r.dose)} g</b><span>dose</span></div><div><b>${gNum(M, r.clics)}</b><span>${stepless(M) ? 'réglage' : 'clics'}</span></div><div><b>${gr(r.tasse)} g</b><span>en tasse</span></div></div>
+      <div class="muted small" style="margin-bottom:10px">Pourquoi : ${pl.why}</div>
+      <button class="primary" data-plan="${esc(nom)}">Préparer ce shot</button>
+    </section>`;
+  }).join('');
+  $('anaList').innerHTML = roastCard + cards;
+}
+
+/* =====================================================================
    7. Historique
    ===================================================================== */
 let histFilter = '';
@@ -946,11 +1092,13 @@ function toRow(s) {
 function showTab(t) {
   $('tabShot').classList.toggle('hidden', t !== 'shot');
   $('tabHist').classList.toggle('hidden', t !== 'hist');
+  $('tabAna').classList.toggle('hidden', t !== 'ana');
+  $('tabBtnAna').classList.toggle('sel', t === 'ana');
   $('tabBtnShot').classList.toggle('sel', t === 'shot');
   $('tabBtnHist').classList.toggle('sel', t === 'hist');
   window.scrollTo(0, 0);
 }
-function renderAll() { renderForm(); renderStats(); renderHistory(); }
+function renderAll() { renderForm(); renderStats(); renderHistory(); renderAnalysis(); }
 
 document.querySelectorAll('[data-step]').forEach((b) => {
   const [f, d] = b.dataset.step.split(':'); bindRepeat(b, () => step(f, +d));
@@ -995,6 +1143,12 @@ $('csvImportBtn').onclick = () => $('csvFile').click();
 $('csvFile').onchange = (e) => { const f = e.target.files[0]; if (f) importCsv(f); e.target.value = ''; };
 $('tabBtnShot').onclick = () => showTab('shot');
 $('tabBtnHist').onclick = () => showTab('hist');
+$('tabBtnAna').onclick = () => showTab('ana');
+$('anaList').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-plan]'); if (!b) return;
+  const c = b.dataset.plan, pl = planFor(c); if (!pl) return;
+  next[c] = pl.recipe; save('next', next); editingId = null; prefill(c); renderAll(); showTab('shot'); toast('Recette prête pour le prochain shot');
+});
 
 prefill(cafeByName(S.cafe) ? S.cafe : cafes[0]?.nom || '');
 $('formTip').textContent = pickTip(null, null);
