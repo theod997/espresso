@@ -26,6 +26,7 @@ Built around a Gaggia Classic Pro and a Kingrinder K6 hand grinder, but the dial
 - **Freshness warnings** based on roast date (best 7–30 days after roasting)
 - **Guided shot timer**: pulse pre-infusion steps (default pump ON 0–3 s, OFF 3–8 s, ON from 8 s until target yield) with beeps, vibration and screen kept awake. The pre-infusion set in the timer applies to every shot (set both to 0 if you do none) and shifts the time target; stopping the timer fills in the time
 - **Recommended recipe on coffee selection**: picking a coffee shows the advised dose, grind and yield with the reason, and pre-fills the form
+- **Drinks tab**: 18 recipes built on a double espresso (black, milk, iced, dessert) with a composition bar and milk-steaming tips for the Gaggia
 - **Analysis tab**: summary by roast level (shots, % on target, average ratio and time, % balanced) and a card per coffee with taste breakdown, time-vs-grind chart, trend, freshness and prep warnings
 - **Learns your grinder**: after 3 shots at 2+ settings, the app fits how many seconds one click (or step) changes the shot for that coffee, and uses it to size the next grind change. It also learns how the coffee drifts as it ages (seconds per week at a constant setting) and compensates. Learning is done per basket, since a precision basket flows differently from the stock one; each coffee gets a recommended next shot you can prepare in one tap
 - **History** with edit/delete, **CSV export** (opens in Excel or Google Sheets) and **CSV import** (restore or move to a new phone)

@@ -129,7 +129,7 @@ textarea, input[type=text], input[type=date] {
 
 /* ---------- Onglets ---------- */
 nav.tabs {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: 1fr 1fr 1fr;
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: repeat(4, 1fr);
   background: var(--surface); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom);
 }
 .an h3 { margin: 0 0 2px; font-size: 17px; }
@@ -145,6 +145,18 @@ nav.tabs {
 .rtable { width: 100%; border-collapse: collapse; font-size: 14px; }
 .rtable td, .rtable th { padding: 6px 4px; text-align: left; border-bottom: 1px solid var(--line); }
 .rtable th { font-size: 12px; color: var(--muted); font-weight: 600; }
+details.drink { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; margin-bottom: 10px; }
+details.drink summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+details.drink summary::-webkit-details-marker { display: none; }
+details.drink summary b { font-size: 17px; }
+details.drink summary span { font-size: 13px; color: var(--muted); text-align: right; }
+details.drink[open] summary { margin-bottom: 8px; }
+.drink .bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; margin: 6px 0 10px; }
+.drink .bar i { display: block; height: 100%; }
+.drink ol { margin: 6px 0 4px 18px; padding: 0; font-size: 15px; }
+.drink ol li { margin-bottom: 4px; }
+.drink .legend { font-size: 12px; color: var(--muted); }
+.drinkcat { margin: 16px 2px 8px; }
 nav.tabs button { border: 0; background: none; height: 64px; font-size: 15px; font-weight: 600; color: var(--muted); }
 nav.tabs button span { display: block; font-size: 20px; line-height: 1.1; }
 nav.tabs button.sel { color: var(--accent); }
@@ -326,6 +338,11 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 </main>
 
 <!-- ============ Onglet Analyse ============ -->
+<main id="tabBoi" class="hidden">
+  <p class="muted small" style="margin:4px 2px 12px">Toutes les recettes partent d’un <b>double expresso</b> (environ 18 g de café → 36 g en tasse). Touche une boisson pour voir la recette.</p>
+  <div id="boiList"></div>
+</main>
+
 <main id="tabAna" class="hidden">
   <div id="anaList"></div>
 </main>
@@ -333,6 +350,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 <nav class="tabs">
   <button id="tabBtnShot" class="sel"><span>☕</span>Shot</button>
   <button id="tabBtnAna"><span>📈</span>Analyse</button>
+  <button id="tabBtnBoi"><span>🥛</span>Boissons</button>
   <button id="tabBtnHist"><span>☰</span>Historique</button>
 </nav>
 
@@ -1099,6 +1117,45 @@ function renderAnalysis() {
 }
 
 /* =====================================================================
+   6 ter. Boissons à base de double expresso
+   ===================================================================== */
+// parts : [quantité en ml ou g, type] pour la barre de composition ; e = expresso, l = lait chaud, m = mousse, w = eau, x = autre
+const DRINKS = [
+  { cat: 'Noir', n: 'Expresso double', t: 'tasse 60–90 ml', parts: [[36, 'e']], steps: ['18 g → 36 g en 33–38 s (avec ta pré-infusion).', 'Tasse préchauffée à l’eau chaude.'] },
+  { cat: 'Noir', n: 'Ristretto double', t: 'tasse 60 ml', parts: [[25, 'e']], steps: ['18 g → 22–27 g : coupe plus tôt, même mouture.', 'Plus sucré et épais, moins amer.'] },
+  { cat: 'Noir', n: 'Lungo', t: 'tasse 120 ml', parts: [[60, 'e']], steps: ['18 g → 54–60 g, mouds 2 à 3 clics plus gros pour rester sous 45 s.', 'Plus léger et plus amer : meilleur avec un café clair.'] },
+  { cat: 'Noir', n: 'Americano', t: 'tasse 250 ml', parts: [[36, 'e'], [150, 'w']], steps: ['Verse 120–180 ml d’eau chaude (≈ 90 °C) dans la tasse.', 'Extrais le double expresso par-dessus (tu gardes la crème).', 'Eau chaude : une bouilloire, ou la buse de la Gaggia (molette ouverte sans le mode vapeur) bien rincée.'] },
+  { cat: 'Noir', n: 'Long black', t: 'tasse 200 ml', parts: [[36, 'e'], [100, 'w']], steps: ['100 ml d’eau chaude d’abord, puis le double expresso dessus.', 'Plus corsé qu’un americano.'] },
+  { cat: 'Lait', n: 'Macchiato', t: 'tasse 90 ml', parts: [[36, 'e'], [15, 'm']], steps: ['Double expresso.', 'Une cuillère de mousse de lait au centre (≈ 15 ml).'] },
+  { cat: 'Lait', n: 'Cortado', t: 'verre 120–150 ml', parts: [[36, 'e'], [40, 'l'], [5, 'm']], steps: ['Double expresso dans un petit verre.', 'Autant de lait chaud que de café (40 ml), très peu de mousse.', 'Chauffe le lait à 60 °C en texturant à peine.'] },
+  { cat: 'Lait', n: 'Flat white', t: 'tasse 150–180 ml', parts: [[36, 'e'], [110, 'l'], [10, 'm']], steps: ['Double expresso (ou ristretto pour plus de douceur).', '120 ml de lait, micro-mousse fine et brillante (1 cm à peine).', 'Verse doucement de près : surface lisse, latte art possible.'] },
+  { cat: 'Lait', n: 'Cappuccino', t: 'tasse 180–200 ml', parts: [[36, 'e'], [80, 'l'], [60, 'm']], steps: ['Double expresso.', '140 ml de lait, aère 4–5 s au début pour une mousse épaisse (1,5–2 cm).', 'Verse en fin de jet pour faire tomber la mousse.'] },
+  { cat: 'Lait', n: 'Latte', t: 'mug 250–300 ml', parts: [[36, 'e'], [200, 'l'], [15, 'm']], steps: ['Double expresso.', '200–230 ml de lait, aère 2–3 s seulement, puis fais tourbillonner jusqu’à 60–65 °C.', 'Fine couche de mousse (1 cm).'] },
+  { cat: 'Lait', n: 'Latte macchiato', t: 'verre haut 300 ml', parts: [[200, 'l'], [60, 'm'], [36, 'e']], steps: ['Lait chaud et mousse d’abord dans le verre.', 'Verse le double expresso doucement au centre : il forme une couche au milieu.'] },
+  { cat: 'Lait', n: 'Mocha', t: 'mug 300 ml', parts: [[20, 'x'], [36, 'e'], [170, 'l'], [20, 'm']], steps: ['20 g de chocolat (noir fondu ou cacao + sucre) au fond du mug.', 'Double expresso dessus, mélange.', 'Lait texturé comme un latte, chantilly en option.'] },
+  { cat: 'Lait', n: 'Café viennois', t: 'tasse 200 ml', parts: [[36, 'e'], [100, 'w'], [50, 'x']], steps: ['Double expresso allongé de 100 ml d’eau chaude.', 'Chantilly bien ferme dessus, cacao en poudre.'] },
+  { cat: 'Froid', n: 'Iced latte', t: 'verre 350 ml', parts: [[36, 'e'], [180, 'l'], [80, 'x']], steps: ['Verre rempli de glaçons.', '180 ml de lait froid.', 'Double expresso par-dessus (sirop d’érable ou vanille en option).'] },
+  { cat: 'Froid', n: 'Iced americano', t: 'verre 350 ml', parts: [[36, 'e'], [150, 'w'], [80, 'x']], steps: ['Glaçons + 150 ml d’eau froide.', 'Double expresso par-dessus.'] },
+  { cat: 'Froid', n: 'Espresso tonic', t: 'verre 300 ml', parts: [[36, 'e'], [150, 'w'], [60, 'x']], steps: ['Glaçons + 150 ml de tonic bien froid.', 'Verse le double expresso très lentement dessus (ça mousse).', 'Super avec un café clair et fruité (Lalesa, Bella Vista).'] },
+  { cat: 'Froid', n: 'Shakerato', t: 'verre à cocktail', parts: [[36, 'e'], [10, 'x']], steps: ['Double expresso + 10 ml de sirop de sucre + glaçons dans un shaker (ou un bocal).', 'Secoue fort 15 s, filtre dans un verre : mousse épaisse.'] },
+  { cat: 'Dessert', n: 'Affogato', t: 'coupe', parts: [[60, 'x'], [36, 'e']], steps: ['Une boule de glace vanille dans une coupe froide.', 'Verse le double expresso brûlant dessus, à déguster tout de suite.'] },
+];
+const DCOL = { e: ['#5a3420', 'expresso'], l: ['#e9d8bf', 'lait chaud'], m: ['#fff7ea', 'mousse'], w: ['#9cc3d8', 'eau / tonic'], x: ['#c48a5a', 'glace, chocolat, sirop…'] };
+const MILK_TIPS = 'Lait sur la Gaggia : passe en mode vapeur, attends le voyant (30–45 s), purge la buse, puis pichet de lait froid, buse juste sous la surface pour aérer (petit « tchh »), enfonce-la ensuite pour faire tourbillonner. Arrête à 60–65 °C (le pichet devient trop chaud à tenir). Essuie et purge la buse, puis purge longuement le groupe avant le shot suivant.';
+function renderDrinks() {
+  const cats = [...new Set(DRINKS.map((d) => d.cat))];
+  $('boiList').innerHTML = cats.map((c) => `<p class="label drinkcat">${c === 'Noir' ? 'Café noir' : c === 'Lait' ? 'Avec du lait' : c === 'Froid' ? 'Boissons froides' : 'Dessert'}</p>` +
+    DRINKS.filter((d) => d.cat === c).map((d) => {
+      const tot = d.parts.reduce((a, q) => a + q[0], 0);
+      const used = [...new Set(d.parts.map((q) => q[1]))];
+      return `<details class="drink"><summary><b>${esc(d.n)}</b><span>${esc(d.t)}</span></summary>
+        <div class="bar">${d.parts.map(([v, k]) => `<i style="width:${(v / tot * 100).toFixed(1)}%;background:${DCOL[k][0]}"></i>`).join('')}</div>
+        <div class="legend">${used.map((k) => `<span style="color:${DCOL[k][0] === '#fff7ea' ? 'var(--muted)' : DCOL[k][0]}">■</span> ${DCOL[k][1]}`).join(' · ')}</div>
+        <ol>${d.steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>`;
+    }).join('')).join('') + `<section class="card" style="margin-top:12px"><p class="label">Mousser le lait</p><div class="small">${esc(MILK_TIPS)}</div></section>`;
+}
+
+/* =====================================================================
    7. Historique
    ===================================================================== */
 let histFilter = '';
@@ -1212,6 +1269,8 @@ function showTab(t) {
   $('tabHist').classList.toggle('hidden', t !== 'hist');
   $('tabAna').classList.toggle('hidden', t !== 'ana');
   $('tabBtnAna').classList.toggle('sel', t === 'ana');
+  $('tabBoi').classList.toggle('hidden', t !== 'boi');
+  $('tabBtnBoi').classList.toggle('sel', t === 'boi');
   $('tabBtnShot').classList.toggle('sel', t === 'shot');
   $('tabBtnHist').classList.toggle('sel', t === 'hist');
   window.scrollTo(0, 0);
@@ -1277,6 +1336,8 @@ $('csvFile').onchange = (e) => { const f = e.target.files[0]; if (f) importCsv(f
 $('tabBtnShot').onclick = () => showTab('shot');
 $('tabBtnHist').onclick = () => showTab('hist');
 $('tabBtnAna').onclick = () => showTab('ana');
+$('tabBtnBoi').onclick = () => showTab('boi');
+renderDrinks();
 $('anaList').addEventListener('click', (e) => {
   const b = e.target.closest('[data-plan]'); if (!b) return;
   const c = b.dataset.plan, pl = planFor(c); if (!pl) return;
