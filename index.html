@@ -524,12 +524,12 @@ function globalModel() {
   const groups = [...new Set(data.map((d) => d.g))], cafesL = [...new Set(data.map((d) => d.c))];
   const xbar = Object.fromEntries(groups.map((g) => { const l = data.filter((d) => d.g === g); return [g, l.reduce((a, d) => a + d.x, 0) / l.length]; }));
   // paramètres : 0 μ, 1 torréfaction, 2 dose, 3 puck, 4 âge (semaines), 5 pente commune, puis par groupe [décalage, écart de pente], puis par café
-  const G0 = 6, C0 = G0 + 2 * groups.length, P = C0 + cafesL.length;
+  const G0 = 6, C0 = G0 + 2 * groups.length, P = C0 + 2 * cafesL.length; // par café : [décalage, écart de pente]
   const row = (d) => { const r = Array(P).fill(0), gi = groups.indexOf(d.g), xc = d.x - xbar[d.g];
-    r[0] = 1; r[1] = d.roast; r[2] = d.dose; r[3] = d.puck; r[4] = d.age; r[5] = xc; r[G0 + 2 * gi] = 1; r[G0 + 2 * gi + 1] = xc; r[C0 + cafesL.indexOf(d.c)] = 1; return r; };
+    r[0] = 1; r[1] = d.roast; r[2] = d.dose; r[3] = d.puck; r[4] = d.age; r[5] = xc; r[G0 + 2 * gi] = 1; r[G0 + 2 * gi + 1] = xc; const ci = cafesL.indexOf(d.c); r[C0 + 2 * ci] = 1; r[C0 + 2 * ci + 1] = xc; return r; };
   const lam = Array(P).fill(1e-6); lam[1] = 2; lam[2] = 2; lam[3] = 2; lam[4] = 8; lam[5] = 1e-6;
   groups.forEach((g, i) => { lam[G0 + 2 * i] = 0.5; lam[G0 + 2 * i + 1] = 3; });
-  cafesL.forEach((c, i) => { lam[C0 + i] = 1.5; });
+  cafesL.forEach((c, i) => { lam[C0 + 2 * i] = 1.5; lam[C0 + 2 * i + 1] = 4; }); // chaque café a sa sensibilité, tirée vers celle du panier tant qu’il a peu de shots à des réglages différents
   const A = Array.from({ length: P }, () => Array(P).fill(0)), bv = Array(P).fill(0);
   data.forEach((d) => { const r = row(d); for (let i = 0; i < P; i++) { if (!r[i]) continue; bv[i] += d.w * r[i] * d.y; for (let j = 0; j < P; j++) A[i][j] += d.w * r[i] * r[j]; } });
   const W = data.reduce((a, d) => a + d.w, 0), lamScale = W / data.length; // garde la même force de « rappel » qu’avant
@@ -537,7 +537,11 @@ function globalModel() {
   const th = solve(A, bv); if (!th) return null;
   const res = data.map((d) => d.y - row(d).reduce((a, v, i) => a + v * th[i], 0));
   const sd = Math.sqrt(res.reduce((a, v, i) => a + data[i].w * v * v, 0) / W * data.length / Math.max(1, data.length - 3));
-  const slope = (g) => th[5] + (groups.includes(g) ? th[G0 + 2 * groups.indexOf(g) + 1] : 0);
+  const slope = (g, c) => {
+    const bg = th[5] + (groups.includes(g) ? th[G0 + 2 * groups.indexOf(g) + 1] : 0);
+    const bc = bg + (c && cafesL.includes(c) ? th[C0 + 2 * cafesL.indexOf(c) + 1] : 0);
+    return bg < 0 ? Math.min(bc, 0.5 * bg) : bc; // un café ne peut pas être 2× moins sensible que la moyenne du panier (shots trop dispersés)
+  };
   GM = { th, groups, cafesL, xbar, G0, C0, sd, n: data.length, data, slope };
   return GM;
 }
@@ -548,11 +552,11 @@ function predictFlow(o) {
   const known = m.groups.includes(g);
   // panier jamais utilisé avec ce moulin : on ne prédit pas (trop incertain)
   if (!known) return null;
-  const b = m.slope(g); if (!(b < -0.01)) return null;
+  const b = m.slope(g, o.cafe); if (!(b < -0.01)) return null;
   const s = { cafe: o.cafe, date: today() };
   const roast = ROASTN[norm(cafeByName(o.cafe)?.torrefaction || 'moyenne')] ?? 0;
   const base = m.th[0] + m.th[1] * roast + m.th[2] * ((o.dose ?? 18) - 18) + m.th[3] * (o.puck === 'oui' ? 1 : 0) + m.th[4] * coffeeAge(s) / 7
-    + m.th[m.G0 + 2 * m.groups.indexOf(g)] + (m.cafesL.includes(o.cafe) ? m.th[m.C0 + m.cafesL.indexOf(o.cafe)] : 0);
+    + m.th[m.G0 + 2 * m.groups.indexOf(g)] + (m.cafesL.includes(o.cafe) ? m.th[m.C0 + 2 * m.cafesL.indexOf(o.cafe)] : 0);
   const at = (clics) => Math.exp(base + b * (clics / gPas(M) - m.xbar[g]));
   const nCafe = m.data.filter((d) => d.c === o.cafe && d.g === g).length;
   // incertitude : bruit du modèle + café peu ou pas connu
@@ -1188,9 +1192,15 @@ function modelCard() {
   const rows = m.groups.map((g) => { const [mo, pa] = g.split('|'), M = moulinOf(mo), n = m.data.filter((d) => d.g === g).length, b = m.slope(g);
     const sec = 28 * (Math.exp(-b) - 1);
     return `<tr><td>${esc(pa || 'non précisé')}${S.moulins.length > 1 ? ' · ' + esc(mo) : ''}</td><td>${n}</td><td>${b < -0.01 ? `${gDelta(M, -1)} ≈ +${fr(sec)} s` : 'pas encore assez de réglages différents'}</td></tr>`; }).join('');
+  const cafeRows = m.cafesL.flatMap((c) => m.groups.map((g) => {
+    const n = m.data.filter((d) => d.c === c && d.g === g).length; if (!n) return '';
+    const [mo, pa] = g.split('|'), M = moulinOf(mo), b = m.slope(g, c);
+    return `<tr><td>${esc(c)}${m.groups.length > 1 ? ` <span class="muted">· ${esc(pa || 'panier ?')}</span>` : ''}</td><td>${n}</td><td>${b < -0.01 ? `${gDelta(M, -1)} ≈ +${fr(28 * (Math.exp(-b) - 1))} s` : '—'}</td></tr>`;
+  })).join('');
   return `<section class="card"><p class="label">Modèle de prédiction</p>
-    <div class="small muted" style="margin-bottom:8px">Appris sur tout ton historique (${m.n} shots, tous cafés confondus), les shots récents comptant davantage : poids divisé par 2 tous les 30 jours et tous les 4 shots plus récents du même café. Précision actuelle : ± ${Math.round((Math.exp(m.sd) - 1) * 100)} % sur le temps.</div>
-    <table class="rtable"><tr><th>Panier</th><th>Shots</th><th>Effet d’un clic (vers 28 s)</th></tr>${rows}</table>
+    <div class="small muted" style="margin-bottom:8px">Appris sur tout ton historique (${m.n} shots, tous cafés confondus), les shots récents comptant davantage : poids divisé par 2 tous les 30 jours et tous les 4 shots plus récents du même café. Chaque café a sa propre sensibilité au clic : tant qu’il a peu de shots, il emprunte celle du panier. Précision actuelle : ± ${Math.round((Math.exp(m.sd) - 1) * 100)} % sur le temps.</div>
+    <table class="rtable"><tr><th>Panier</th><th>Shots</th><th>Effet d’un clic moyen (vers 28 s)</th></tr>${rows}</table>
+    ${cafeRows ? `<table class="rtable" style="margin-top:10px"><tr><th>Café</th><th>Shots</th><th>Effet d’un clic propre à ce café</th></tr>${cafeRows}</table>` : ''}
     <div class="small" style="margin-top:10px">À réglage égal, temps d’écoulement :<br>
       café foncé vs moyen ${pct(m.th[1])} · +1 g de dose ${pct(m.th[2])} · puck screen ${pct(m.th[3])} · une semaine de plus ${pct(m.th[4])}</div>
     <div class="small muted" style="margin-top:6px">Ces effets se précisent à chaque shot. Coupe toujours au poids visé et note la pré-infusion : c’est ce qui rend la prédiction fiable.</div></section>`;
