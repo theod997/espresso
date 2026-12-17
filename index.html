@@ -191,6 +191,8 @@ nav.tabs button.sel { color: var(--accent); }
 .tsteps li.cur { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; font-weight: 700; }
 .tsteps li.done { opacity: .5; }
 .timerbtn { width: 100%; margin-top: 12px; }
+.pred { margin-top: 10px; font-size: 14px; text-align: center; color: var(--muted); }
+.pred b { color: var(--text); }
 .recobox { margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--surface2); }
 .recobox .recipe { margin: 8px 0; }
 .recobox .recipe div { background: var(--surface); }
@@ -286,6 +288,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
     </div>
     <input type="range" id="tempsRange" min="10" max="60" step="1" aria-label="Temps en secondes">
     <div class="rangescale"><span>10 s</span><span id="vTimeTarget">cible 25–30 s</span><span>60 s</span></div>
+    <div class="pred" id="vPred"></div>
     <button class="secondary timerbtn" id="openTimer">⏱ Minuteur guidé</button>
   </section>
 
@@ -470,6 +473,87 @@ function grindModel(cafe, moulin, panier = '') {
   return { b, c, n, M, pts, a: my - b * mx, days: Math.max(...pts.map(D)) - Math.min(...pts.map(D)) };
 }
 const dayNum = (d) => Math.round(new Date((d || today()) + 'T12:00') / 864e5);
+
+/* ---------- Modèle de prédiction commun à tous les cafés ----------
+   ln(temps d'écoulement) = μ + effet torréfaction + effet dose + effet puck screen + effet âge du café
+                            + décalage du (moulin, panier) + pente du (moulin, panier) × (réglage − réglage moyen)
+                            + écart propre au café
+   - temps d'écoulement = temps total − pré-infusion, ramené au rendement cible (eqTime)
+   - régression ridge : les écarts par café et par panier sont « tirés » vers la moyenne tant qu'il y a peu de shots,
+     ce qui permet de prédire un café jamais testé à partir des autres, et un nouveau panier à partir de l'ancien.
+   - le logarithme rend compte du fait que le temps grimpe de plus en plus vite quand on moud fin. */
+const ROASTN = { claire: -1, moyenne: 0, foncee: 1 };
+const gKey = (s) => `${moulinOf(s.moulin).nom}|${s.panier || ''}`;
+function coffeeAge(s) { // jours depuis la torréfaction, sinon depuis le 1er shot de ce café (+14 j supposés)
+  const c = cafeByName(s.cafe);
+  if (c?.date) return Math.max(0, dayNum(s.date) - dayNum(c.date));
+  const first = shotsOf(s.cafe)[0];
+  return 14 + Math.max(0, dayNum(s.date) - dayNum(first?.date || s.date));
+}
+function solve(A, b) { // élimination de Gauss avec pivot partiel
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let i = 0; i < n; i++) {
+    let p = i; for (let k = i + 1; k < n; k++) if (Math.abs(M[k][i]) > Math.abs(M[p][i])) p = k;
+    [M[i], M[p]] = [M[p], M[i]];
+    if (Math.abs(M[i][i]) < 1e-12) return null;
+    for (let k = i + 1; k < n; k++) { const f = M[k][i] / M[i][i]; for (let j = i; j <= n; j++) M[k][j] -= f * M[i][j]; }
+  }
+  const x = Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) { let t = M[i][n]; for (let j = i + 1; j < n; j++) t -= M[i][j] * x[j]; x[i] = t / M[i][i]; }
+  return x;
+}
+let GM = null; // modèle en cache, recalculé quand les shots changent
+let GMsig = '';
+function globalModel() {
+  const sig = shots.length + ':' + shots.map((s) => s.id + s.clics + s.temps + s.tasse + (s.panier || '') + (s.puck || '') + (s.preinf || '')).join(',');
+  if (sig === GMsig) return GM;
+  GMsig = sig; GM = null;
+  const data = shots.filter((s) => s.dose > 0 && s.tasse > 0 && s.cafe && !isChoked(s)).map((s) => {
+    const flow = eqTime(s) - (Number(s.preinf) || 0);
+    return { s, y: Math.log(clamp(flow, 6, 90)), x: s.clics / gPas(moulinOf(s.moulin)), g: gKey(s), c: s.cafe,
+      roast: ROASTN[norm(roastOf(s))] ?? 0, dose: s.dose - 18, puck: s.puck === 'oui' ? 1 : 0, age: coffeeAge(s) / 7 };
+  });
+  if (data.length < 4) return null;
+  const groups = [...new Set(data.map((d) => d.g))], cafesL = [...new Set(data.map((d) => d.c))];
+  const xbar = Object.fromEntries(groups.map((g) => { const l = data.filter((d) => d.g === g); return [g, l.reduce((a, d) => a + d.x, 0) / l.length]; }));
+  // paramètres : 0 μ, 1 torréfaction, 2 dose, 3 puck, 4 âge (semaines), 5 pente commune, puis par groupe [décalage, écart de pente], puis par café
+  const G0 = 6, C0 = G0 + 2 * groups.length, P = C0 + cafesL.length;
+  const row = (d) => { const r = Array(P).fill(0), gi = groups.indexOf(d.g), xc = d.x - xbar[d.g];
+    r[0] = 1; r[1] = d.roast; r[2] = d.dose; r[3] = d.puck; r[4] = d.age; r[5] = xc; r[G0 + 2 * gi] = 1; r[G0 + 2 * gi + 1] = xc; r[C0 + cafesL.indexOf(d.c)] = 1; return r; };
+  const lam = Array(P).fill(1e-6); lam[1] = 2; lam[2] = 2; lam[3] = 2; lam[4] = 8; lam[5] = 1e-6;
+  groups.forEach((g, i) => { lam[G0 + 2 * i] = 0.5; lam[G0 + 2 * i + 1] = 3; });
+  cafesL.forEach((c, i) => { lam[C0 + i] = 1.5; });
+  const A = Array.from({ length: P }, () => Array(P).fill(0)), bv = Array(P).fill(0);
+  data.forEach((d) => { const r = row(d); for (let i = 0; i < P; i++) { if (!r[i]) continue; bv[i] += r[i] * d.y; for (let j = 0; j < P; j++) A[i][j] += r[i] * r[j]; } });
+  for (let i = 0; i < P; i++) A[i][i] += lam[i];
+  const th = solve(A, bv); if (!th) return null;
+  const res = data.map((d) => d.y - row(d).reduce((a, v, i) => a + v * th[i], 0));
+  const sd = Math.sqrt(res.reduce((a, v) => a + v * v, 0) / Math.max(1, data.length - 3));
+  const slope = (g) => th[5] + (groups.includes(g) ? th[G0 + 2 * groups.indexOf(g) + 1] : 0);
+  GM = { th, groups, cafesL, xbar, G0, C0, sd, n: data.length, data, slope };
+  return GM;
+}
+// Temps d'écoulement prévu (s, hors pré-infusion) pour un café, un moulin, un panier et un réglage donnés
+function predictFlow(o) {
+  const m = globalModel(); if (!m) return null;
+  const M = moulinOf(o.moulin), g = `${M.nom}|${o.panier || ''}`;
+  const known = m.groups.includes(g);
+  // panier jamais utilisé avec ce moulin : on ne prédit pas (trop incertain)
+  if (!known) return null;
+  const b = m.slope(g); if (!(b < -0.01)) return null;
+  const s = { cafe: o.cafe, date: today() };
+  const roast = ROASTN[norm(cafeByName(o.cafe)?.torrefaction || 'moyenne')] ?? 0;
+  const base = m.th[0] + m.th[1] * roast + m.th[2] * ((o.dose ?? 18) - 18) + m.th[3] * (o.puck === 'oui' ? 1 : 0) + m.th[4] * coffeeAge(s) / 7
+    + m.th[m.G0 + 2 * m.groups.indexOf(g)] + (m.cafesL.includes(o.cafe) ? m.th[m.C0 + m.cafesL.indexOf(o.cafe)] : 0);
+  const at = (clics) => Math.exp(base + b * (clics / gPas(M) - m.xbar[g]));
+  const nCafe = m.data.filter((d) => d.c === o.cafe && d.g === g).length;
+  // incertitude : bruit du modèle + café peu ou pas connu
+  const sdl = Math.sqrt(m.sd ** 2 + (nCafe ? 0.15 ** 2 / nCafe : 0.3 ** 2));
+  const target = (flowT) => gRound(M, clamp((m.xbar[g] + (Math.log(flowT) - base) / b) * gPas(M), 0, 999));
+  const perClick = (clics) => at(clics - gPas(M)) - at(clics); // secondes gagnées en moulant 1 pas plus fin
+  return { at, target, perClick, sdl, nCafe, n: m.n, b, M };
+}
+const fmtPred = (flow, sdl, pi) => { const t = Math.round(flow + pi), lo = Math.round(flow * Math.exp(-sdl) + pi), hi = Math.round(flow * Math.exp(sdl) + pi); return { t, lo, hi }; };
 const MID = (TIME_LO + TIME_HI) / 2;
 // Réglage conseillé pour viser le milieu de la cible, à partir d'un shot de référence
 // en tenant compte de l'évolution du café depuis ce shot (c secondes par jour)
@@ -492,7 +576,7 @@ function prefill(cafe) {
   if (src) {
     F.dose = Math.round(src.dose * 10); F.clics = src.clics; F.tasse = Math.round(src.tasse * 10);
     F.temps = rec ? 28 + preinfS() : src.temps;
-  } else { F.dose = 180; F.temps = 28; F.tasse = Math.round(180 * profile(cafeByName(cafe)?.torrefaction).target); }
+  } else { F.dose = 180; F.temps = 28; F.tasse = Math.round(180 * profile(cafeByName(cafe)?.torrefaction).target); const r = cafe && recoFor(cafe); if (r) F.clics = r.recipe.clics; }
   F.panier = last?.panier || ''; F.puck = last?.puck || ''; F.preinf = preinfS();
   F.moulin = moulinOf(rec?.moulin || pl?.recipe.moulin || last?.moulin || S.moulin).nom;
   F.gout = ''; F.note = ''; $('note').value = '';
@@ -527,6 +611,12 @@ function recoFor(cafe) {
   const list = shotsOf(cafe), P = profile(cafeByName(cafe)?.torrefaction), M = moulinOf(S.moulin);
   if (!list.length) {
     const base = P.light ? 'Café clair : commence un peu plus fin et accepte un ratio jusqu’à 1:2,5.' : P.dark ? 'Café foncé : commence un peu plus gros et vise 1:1,8–2,0.' : 'Café moyen : vise 1:2.';
+    const gp = predictFlow({ cafe, moulin: M.nom, panier: F.panier, dose: 18, puck: F.puck });
+    if (gp) {
+      const cl = gp.target(MID), pr = fmtPred(gp.at(cl), gp.sdl, preinfS());
+      return { recipe: { dose: 18, clics: cl, tasse: Math.round(18 * P.target * 10) / 10, moulin: M.nom },
+        why: `Premier shot de ce café : le modèle l’estime d’après tes ${gp.n} shots des autres cafés (torréfaction, panier, puck screen). À ${gSet(M, cl)}, ≈ ${pr.t} s au total, mais l’incertitude est grande (${pr.lo}–${pr.hi} s). ${base}`, tips: [] };
+    }
     return { recipe: { dose: 18, clics: F.clics, tasse: Math.round(18 * P.target * 10) / 10, moulin: M.nom }, why: `Premier shot de ce café. ${base} Garde ton réglage actuel, l’app ajustera après ce shot.`, tips: [] };
   }
   const pl = planFor(cafe, F.panier), rec = next[cafe] && (next[cafe].panier ?? F.panier) === F.panier ? next[cafe] : null;
@@ -550,6 +640,10 @@ function renderForm() {
   $('editCafeBtn').classList.toggle('hidden', !cafeByName(F.cafe));
   $('editCafeBtn').textContent = `Modifier « ${F.cafe} »`;
   $('recoBox').innerHTML = editingId ? '' : recoHtml();
+  const gp = F.cafe ? predictFlow({ cafe: F.cafe, moulin: F.moulin, panier: F.panier, dose: F.dose / 10, puck: F.puck }) : null;
+  if (gp) { const pr = fmtPred(gp.at(F.clics) * (F.tasse / 10) / (F.dose / 10 * profile(cafeByName(F.cafe)?.torrefaction).target), gp.sdl, preinfS());
+    $('vPred').innerHTML = `Prévu à ${gSet(moulinOf(F.moulin), F.clics)} pour ${gr(F.tasse / 10)} g : <b>≈ ${pr.t} s</b> <span>(${pr.lo}–${pr.hi} s)</span>`; }
+  else $('vPred').innerHTML = '';
   $('vDose').innerHTML = `${fr(F.dose / 10)}<small> g</small>`;
   const M = moulinOf(F.moulin);
   $('vClics').innerHTML = stepless(M) ? gNum(M, F.clics) : `${F.clics}<small> clics</small>`;
@@ -835,6 +929,14 @@ function analyze(shot, prev) {
   }
   // Historique : si on a appris la sensibilité du moulin pour ce café, on chiffre le réglage plus précisément
   const model = choked ? null : grindModel(shot.cafe, shot.moulin, shot.panier);
+  const gp = choked ? null : predictFlow({ cafe: shot.cafe, moulin: shot.moulin, panier: shot.panier, dose: d, puck: shot.puck });
+  if (grind && gp && !model) {
+    const flow = Math.max(6, tt - pi), st = clamp(Math.round(Math.log(MID / flow) / gp.b), -3, 3);
+    if (st && Math.sign(st) === Math.sign(grind.delta)) {
+      grind.delta = st; grind.learned = true;
+      grind.text = `D'après le modèle (${gp.n} shots, tous cafés), avec ce panier ${gDelta(M, -1)} ≈ +${Math.round(Math.abs(flow * (Math.exp(-gp.b) - 1)))} s ici. Pour viser ${T.lo + 2}–${T.hi - 2} s : ${gDelta(M, st)} → ${gSet(M, gAdd(M, c, st))}.`;
+    }
+  }
   if (grind && model) {
     const st = modelSteps(model, shot);
     if (st && Math.sign(st) === Math.sign(grind.delta)) {
@@ -1041,7 +1143,13 @@ function planFor(cafe, panier) {
   const d = (best || last).dose, ty = Math.round(d * P.target * 10) / 10;
   const balanced = best && goutKey(best) === 'equilibre';
   let clics = last.clics, why;
-  if (balanced && inTarget(best) && !model) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
+  const gp = predictFlow({ cafe, moulin: M.nom, panier: pk, dose: d, puck: last.puck });
+  if (gp && same.length) {
+    const want = gp.target(MID);
+    clics = clamp(want, gAdd(M, last.clics, -3), gAdd(M, last.clics, 3)); // pas plus de 3 crans d'un coup
+    const pr = fmtPred(gp.at(clics), gp.sdl, preinfS());
+    why = `prédiction du modèle (${gp.n} shots, dont ${gp.nCafe} de ce café avec ce panier) : à ${gSet(M, clics)}, ≈ ${pr.t} s au total (entre ${pr.lo} et ${pr.hi} s). Ici ${gDelta(M, -1)} ≈ +${Math.round(gp.perClick(clics))} s.`;
+  } else if (balanced && inTarget(best) && !model) { clics = best.clics; why = `ton meilleur shot (équilibré, ${best.temps} s, 1:${fr(ratioOf(best))}) : refais-le.`; }
   else if (model) { const st = modelSteps(model, last); clics = gAdd(M, last.clics, st); why = `d'après ${model.n} shots, ${gDelta(M, 1)} ≈ ${fr(-model.b)} s${driftText(model) ? ' et ' + driftText(model) : ''} : ${st ? gDelta(M, st) + ' depuis ton dernier shot' : 'ton dernier réglage est déjà bon'}.`; }
   else if (best) { clics = best.clics; why = 'ton shot le plus proche de la cible.'; }
   else { const a = analyze(last, list.slice(0, -1)); clics = a.recipe.clics; why = a.main ? `${a.main.title}. ${a.main.text}` : 'ton dernier shot était dans la cible, refais-le.'; }
@@ -1049,7 +1157,7 @@ function planFor(cafe, panier) {
   let tasteTip = '';
   if (dist.n >= 3 && dist.acide / dist.n >= 0.5) tasteTip = 'Tes derniers shots sont souvent acides : vise un rendement un peu plus long (+2 g) ou une eau plus chaude.';
   if (dist.n >= 3 && dist.amer / dist.n >= 0.5) tasteTip = 'Tes derniers shots sont souvent amers : rendement un peu plus court (−2 g) et purge bien après la vapeur.';
-  return { M, pk, model, why, tasteTip, recipe: { dose: d, clics, tasse: ty, moulin: M.nom } };
+  return { M, pk, model, gp, why, tasteTip, recipe: { dose: d, clics, tasse: ty, moulin: M.nom } };
 }
 function scatter(model, list, M) {
   const pts = list.filter((s) => moulinOf(s.moulin).nom === M.nom && s.dose > 0 && s.tasse > 0).slice(-20)
@@ -1064,6 +1172,20 @@ function scatter(model, list, M) {
   return `<div class="scatter"><div class="muted small">Temps (hors pré-infusion, ramené à 1:2) selon la mouture</div>
     <svg viewBox="0 0 200 100" preserveAspectRatio="none">${band}${line}${dots}</svg>
     <div class="ax"><span>${gNum(M, x0)} (fin)</span><span>${stepless(M) ? 'réglage' : 'clics'}</span><span>${gNum(M, x1)} (gros)</span></div></div>`;
+}
+function modelCard() {
+  const m = globalModel();
+  if (!m) return '<section class="card"><p class="label">Modèle de prédiction</p><div class="small muted">Il faut au moins 4 shots (non étouffés) pour l’activer.</div></section>';
+  const pct = (v) => `${v > 0 ? '+' : '−'}${Math.round(Math.abs(Math.exp(v) - 1) * 100)} %`;
+  const rows = m.groups.map((g) => { const [mo, pa] = g.split('|'), M = moulinOf(mo), n = m.data.filter((d) => d.g === g).length, b = m.slope(g);
+    const sec = 28 * (Math.exp(-b) - 1);
+    return `<tr><td>${esc(pa || 'non précisé')}${S.moulins.length > 1 ? ' · ' + esc(mo) : ''}</td><td>${n}</td><td>${gDelta(M, -1)} ≈ +${fr(sec)} s</td></tr>`; }).join('');
+  return `<section class="card"><p class="label">Modèle de prédiction</p>
+    <div class="small muted" style="margin-bottom:8px">Appris sur ${m.n} shots, tous cafés confondus. Précision actuelle : ± ${Math.round((Math.exp(m.sd) - 1) * 100)} % sur le temps.</div>
+    <table class="rtable"><tr><th>Panier</th><th>Shots</th><th>Effet d’un clic (vers 28 s)</th></tr>${rows}</table>
+    <div class="small" style="margin-top:10px">À réglage égal, temps d’écoulement :<br>
+      café foncé vs moyen ${pct(m.th[1])} · +1 g de dose ${pct(m.th[2])} · puck screen ${pct(m.th[3])} · une semaine de plus ${pct(m.th[4])}</div>
+    <div class="small muted" style="margin-top:6px">Ces effets se précisent à chaque shot. Coupe toujours au poids visé et note la pré-infusion : c’est ce qui rend la prédiction fiable.</div></section>`;
 }
 function renderAnalysis() {
   if (!shots.length) { $('anaList').innerHTML = '<div class="empty">Enregistre quelques shots : l’analyse apparaîtra ici.</div>'; return; }
@@ -1113,7 +1235,7 @@ function renderAnalysis() {
       <button class="primary" data-plan="${esc(nom)}">Préparer ce shot</button>
     </section>`;
   }).join('');
-  $('anaList').innerHTML = roastCard + cards;
+  $('anaList').innerHTML = modelCard() + roastCard + cards;
 }
 
 /* =====================================================================
