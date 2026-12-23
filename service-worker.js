@@ -1,6 +1,7 @@
 // Service worker : garde l'app en cache pour qu'elle s'ouvre même sans réseau.
 // Change CACHE à chaque mise à jour importante pour forcer le rafraîchissement.
-const CACHE = 'espresso-v15';
+// Change aussi le numéro affiché à côté du titre dans index.html.
+const CACHE = 'espresso-v16';
 const FILES = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -21,7 +22,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, { cache: 'no-cache' }) // toujours vérifier s'il y a une version plus récente
       .then((res) => {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy));

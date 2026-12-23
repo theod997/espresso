@@ -262,7 +262,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 <body>
 
 <header>
-  <h1>Espresso 1:2</h1>
+  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v16</small></h1>
 </header>
 
 <!-- ============ Onglet Shot ============ -->
@@ -1031,8 +1031,12 @@ function scaleLive() { // mise à jour légère, au plus une fois par image
 }
 function scaleUi() {
   const c = $('scaleCard'); if (!c) return;
-  c.classList.toggle('hidden', !BT);
-  if (!BT) return;
+  c.classList.remove('hidden');
+  if (!BT) { // pas de Bluetooth web : on dit pourquoi au lieu de cacher la carte
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+    c.innerHTML = `<div class="name">Balance Bluetooth</div><div class="sub">${ios ? 'L’iPhone et l’iPad ne permettent pas aux applis web de se connecter en Bluetooth.' : 'Ce navigateur ne donne pas accès au Bluetooth. Ouvre l’appli dans Google Chrome.'}</div>`;
+    return;
+  }
   c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance ${esc(SC.dev?.name || '')}</div><div class="sub">connectée${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
       <div class="scalew" id="scW">${fr(SC.w)}<small> g</small></div></div>
     <div class="scalebtns"><button class="secondary" data-sc="tare">Tarer</button><button class="secondary" data-sc="dose">→ Dose</button><button class="secondary" data-sc="tasse">→ En tasse</button></div>
