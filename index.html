@@ -193,6 +193,20 @@ nav.tabs button.sel { color: var(--accent); }
 .timerbtn { width: 100%; margin-top: 12px; }
 .pred { margin-top: 10px; font-size: 14px; text-align: center; color: var(--muted); }
 .pred b { color: var(--text); }
+/* ---------- Balance Bluetooth ---------- */
+.scalecard .row { gap: 10px; }
+.scalew { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.scalew small { font-size: 15px; color: var(--muted); font-weight: 600; }
+.scalebtns { display: flex; gap: 8px; margin-top: 10px; }
+.scalebtns .secondary { min-height: 44px; font-size: 15px; }
+.tscale { text-align: center; margin: 4px 0 10px; }
+.tscale .w { font-size: 56px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.tscale .w small { font-size: 24px; color: var(--muted); }
+.tscale .f { font-size: 15px; color: var(--muted); font-weight: 600; }
+.tbar { height: 10px; border-radius: 6px; background: var(--surface2); overflow: hidden; margin: 8px 0 2px; }
+.tbar i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
+.tphase.stop { background: var(--bad); color: #fff; }
+.tphase.stop .nx { color: #fff; }
 .recobox { margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--surface2); }
 .recobox .recipe { margin: 8px 0; }
 .recobox .recipe div { background: var(--surface); }
@@ -266,6 +280,8 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
     <button id="editCafeBtn" class="linkbtn">Modifier ce café</button>
     <div id="recoBox"></div>
   </section>
+
+  <section class="card scalecard hidden" id="scaleCard"></section>
 
   <section class="card">
     <div class="row">
@@ -386,6 +402,7 @@ let shots = load('shots', []);
 let cafes = load('cafes', null) || [...new Map(shots.map((s) => [s.cafe, { nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' }])).values()];
 let next = load('next', {});         // "prochaine recette" par café
 let S = load('settings', { cafe: '', tipIdx: 0 });
+if (S.scaleLag == null) S.scaleLag = 1.2; // secondes de débit qui coulent encore après l'alerte d'arrêt (appris)
 if (!S.timer) S.timer = { on: 3, pause: 5 }; // pré-infusion par impulsion, réglée dans le minuteur
 const preinfS = () => (S.timer.on || S.timer.pause ? S.timer.on + S.timer.pause : 0);
 if (!S.paniers) S.paniers = ['IMS 18 g', 'Gaggia d’origine'];
@@ -873,10 +890,19 @@ function renderTimer() {
   if (TM.run && i !== TM.phase) { if (TM.phase >= 0) beep(true); TM.phase = i; }
   const T = timeRange({ preinf: S.timer.on + S.timer.pause });
   const left = cur.to === Infinity ? '' : `${cur.to === steps[i + 1]?.from && steps[i + 1].on ? 'Pompe ON' : 'Pompe OFF'} dans ${Math.ceil(cur.to - el)} s`;
-  $('timerInner').innerHTML = `
+  const tgt = F.tasse / 10;
+  if (TM.run && SC.ok && SC.w < Math.min(5, tgt / 2)) TM.armed = true; // la tare a bien été prise
+  if (TM.run && SC.ok && TM.armed && TM.tStop == null && cur.on && i === steps.length - 1 && SC.w + Math.max(0, SC.flow) * S.scaleLag >= tgt) scaleStop(el, true);
+  const stopped = TM.tStop != null;
+  const scaleHtml = !BT ? '' : SC.ok ? `<div class="tscale"><div class="w">${fr(Math.max(0, SC.w))}<small> / ${gr(tgt)} g</small></div>
+      <div class="tbar"><i style="width:${clamp(SC.w / tgt * 100, 0, 100)}%"></i></div>
+      <div class="f">${fr(Math.max(0, SC.flow))} g/s · ${TM.run ? (stopped ? 'égouttage…' : (TM.armed ? 'alerte juste avant le poids visé' : 'tare en attente : appuie sur la tare de la balance')) : 'la balance sera tarée au démarrage'}</div></div>`
+    : TM.run ? '' : `<button class="secondary" id="scConnect" style="margin-bottom:10px">${SC.busy ? 'Connexion…' : '⚖️ Connecter la balance Bookoo'}</button>`;
+  const parts = [`
     <h2>Minuteur</h2>
-    <div class="tclock">${Math.floor(el)}<small> s</small></div>
-    <div class="tphase ${TM.run ? (cur.on ? 'on' : 'off') : ''}">${TM.run ? cur.label : 'Prêt'}<span class="nx">${TM.run ? (left || `cible ${T.lo}–${T.hi} s · ${gr(F.tasse / 10)} g`) : `Lance le chrono en même temps que la pompe`}</span></div>
+    <div class="tclock">${Math.floor(stopped ? TM.tStop : el)}<small> s</small></div>
+`, scaleHtml, `
+    ${stopped ? `<div class="tphase stop">STOP pompe !<span class="nx">Laisse égoutter, le poids final est pris automatiquement</span></div>` : `<div class="tphase ${TM.run ? (cur.on ? 'on' : 'off') : ''}">${TM.run ? cur.label : 'Prêt'}<span class="nx">${TM.run ? (left || `cible ${T.lo}–${T.hi} s · ${gr(F.tasse / 10)} g`) : `Lance le chrono en même temps que la pompe`}</span></div>`}
     <ol class="tsteps">${steps.map((x, k) => `<li class="${TM.run && k === i ? 'cur' : TM.run && k < i ? 'done' : ''}">${k + 1}. <b>${x.label}</b> · ${x.what}</li>`).join('')}</ol>
     ${TM.run ? '' : `<section class="card">
       <div class="row"><div><div class="name">Pompe ON au début</div><div class="sub">secondes (0 = sans pré-infusion)</div></div>
@@ -884,24 +910,136 @@ function renderTimer() {
       <div class="row"><div><div class="name">Pause pompe OFF</div><div class="sub">secondes</div></div>
         <div class="stepper"><button data-tm="pause:-1">−</button><div class="val">${S.timer.pause}<small> s</small></div><button data-tm="pause:1">+</button></div></div>
     </section>`}
-    <button class="primary" id="tmGo">${TM.run ? 'Stop : 36 g atteints'.replace('36', gr(F.tasse / 10)) : '▶ Démarrer'}</button>
-    <button class="secondary" id="tmClose" style="margin-top:10px">${TM.run ? 'Annuler' : 'Fermer'}</button>`;
+`, `<button class="primary" id="tmGo">${stopped ? 'Valider maintenant' : TM.run ? (SC.ok ? 'Stop maintenant' : 'Stop : 36 g atteints'.replace('36', gr(F.tasse / 10))) : '▶ Démarrer'}</button>
+    <button class="secondary" id="tmClose" style="margin-top:10px">${TM.run ? 'Annuler' : 'Fermer'}</button>`];
+  const box = $('timerInner');
+  if (box.children.length !== parts.length) box.innerHTML = parts.map(() => '<div></div>').join('');
+  parts.forEach((h, k) => { const d = box.children[k]; if (d._h !== h) { d._h = h; d.innerHTML = h; } }); // un bouton n'est pas recréé sous le doigt
 }
-function openTimer() { TM.run = false; TM.phase = -1; renderTimer(); $('timer').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
+function openTimer() { TM.run = false; TM.phase = -1; TM.tStop = null; renderTimer(); $('timer').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
 function closeTimer() {
   clearInterval(TM.iv); TM.run = false; TM.lock?.release?.(); TM.lock = null;
   $('timer').classList.add('hidden'); document.body.style.overflow = '';
 }
 async function startTimer() {
-  beep(false); TM.t0 = performance.now(); TM.run = true; TM.phase = 0;
+  beep(false); TM.t0 = performance.now(); TM.run = true; TM.phase = 0; TM.tStop = null; TM.armed = false;
+  if (SC.ok) scaleSend(0x01); // tare : la tasse doit déjà être sur la balance
   try { TM.lock = await navigator.wakeLock?.request('screen'); } catch {}
   TM.iv = setInterval(renderTimer, 200); renderTimer();
 }
 function stopTimer() {
-  const el = Math.round((performance.now() - TM.t0) / 1000);
+  const el0 = (performance.now() - TM.t0) / 1000;
+  if (SC.ok && TM.tStop == null) return scaleStop(el0, false); // on attend la fin de l'égouttage
+  if (SC.ok) return scaleFinish();
+  const el = Math.round(TM.tStop ?? el0);
   closeTimer(); beep(false);
   F.temps = clamp(el, 1, 120); F.preinf = preinfS();
   renderForm(); toast(`${el} s enregistrées. Pèse la tasse et valide.`);
+}
+
+/* ---------- Balance Bluetooth BOOKOO (Themis Mini et compatibles) ----------
+   Protocole publié par Bookoo (github.com/BooKooCode/OpenSource) : service 0x0FFE,
+   poids en notifications sur 0xFF11 (trames de 20 octets), commandes sur 0xFF12. */
+const BT = !!navigator.bluetooth;
+const SC = { dev: null, cmd: null, ok: false, busy: false, want: false, w: 0, flow: 0, bat: null };
+function scaleParse(v) {
+  if (v.byteLength < 20 || v.getUint8(0) !== 0x03 || v.getUint8(1) !== 0x0b) return;
+  let x = 0; for (let i = 0; i < 19; i++) x ^= v.getUint8(i);
+  if (x !== v.getUint8(19)) return;
+  const sg = (b) => (b === 45 ? -1 : 1);
+  SC.w = sg(v.getUint8(6)) * ((v.getUint8(7) << 16) | (v.getUint8(8) << 8) | v.getUint8(9)) / 100;
+  SC.flow = sg(v.getUint8(10)) * ((v.getUint8(11) << 8) | v.getUint8(12)) / 100;
+  SC.bat = v.getUint8(13);
+  if (TM.run && TM.tStop != null) scaleSettle();
+  scaleLive();
+}
+async function scaleSend(c) { // octets : 03 0A c 00 00 checksum
+  if (!SC.cmd) return;
+  const b = [0x03, 0x0a, c, 0x00, 0x00]; b.push(b.reduce((a, v) => a ^ v, 0));
+  const u = new Uint8Array(b);
+  try { await (SC.cmd.properties?.writeWithoutResponse ? SC.cmd.writeValueWithoutResponse(u) : SC.cmd.writeValueWithResponse(u)); } catch { toast('La balance n’a pas reçu la commande'); }
+}
+async function scaleLink(dev) {
+  SC.dev = dev; SC.busy = true; scaleUi();
+  if (!dev._esBound) { dev._esBound = true; dev.addEventListener('gattserverdisconnected', scaleLost); }
+  const srv = await (await dev.gatt.connect()).getPrimaryService(0x0ffe);
+  const wc = await srv.getCharacteristic(0xff11);
+  SC.cmd = await srv.getCharacteristic(0xff12);
+  wc.addEventListener('characteristicvaluechanged', (e) => scaleParse(e.target.value));
+  await wc.startNotifications();
+  SC.ok = true; SC.busy = false; SC.want = true;
+  S.scaleName = dev.name || 'BOOKOO'; save('settings', S);
+  scaleUi(); toast('Balance connectée');
+}
+async function scaleConnect() {
+  if (!BT) return;
+  if (SC.busy) return;
+  let known = SC.dev;
+  try {
+    if (!known && !SC.pick) known = (await navigator.bluetooth.getDevices?.())?.find((d) => /^BOOKOO/i.test(d.name || '')); // déjà autorisée
+    if (known && !SC.pick) await Promise.race([scaleLink(known), new Promise((_, no) => setTimeout(() => no(new Error('délai')), 8000))]);
+    else { known = null; await scaleLink(await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'BOOKOO' }], optionalServices: [0x0ffe] })); }
+    SC.pick = false;
+  } catch (e) {
+    SC.pick = !!known; // au prochain appui, on repasse par la liste
+    SC.busy = false; SC.ok = false; try { SC.dev?.gatt?.disconnect(); } catch {} scaleUi();
+    if (e?.name !== 'NotFoundError') toast(known ? 'Balance introuvable. Allume-la et appuie encore.' : 'Connexion impossible : la balance est-elle déjà connectée ailleurs ?');
+  }
+}
+async function scaleLost() {
+  SC.ok = false; SC.cmd = null; scaleUi();
+  if (!SC.want || SC.retry) return;
+  SC.retry = true;
+  for (let k = 0; k < 5 && SC.want && !SC.ok; k++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    if (SC.want && !SC.ok && !SC.busy) try { await scaleLink(SC.dev); } catch { SC.busy = false; scaleUi(); }
+  }
+  SC.retry = false;
+}
+function scaleDisconnect() { SC.want = false; try { SC.dev?.gatt?.disconnect(); } catch {} SC.ok = false; scaleUi(); }
+// Arrêt : pompe à couper maintenant (auto = poids visé presque atteint, l'égouttage finit le travail)
+function scaleStop(el, auto) {
+  TM.calm = 0; TM.tStop = el; TM.flowStop = Math.max(0, SC.flow); TM.wMax = SC.w; TM.settle = performance.now();
+  beep(true); setTimeout(() => beep(true), 350); navigator.vibrate?.([400, 150, 400]);
+  if (!auto) { TM.flowStop = 0; renderTimer(); } // arrêt manuel : on n'apprend pas le décalage
+}
+// Le poids est stable (débit quasi nul pendant 1,5 s) ou 6 s se sont écoulées : on enregistre
+function scaleSettle() {
+  const now = performance.now();
+  if (SC.w < TM.wMax - 3) return scaleFinish(); // tasse retirée : on garde le dernier poids
+  TM.wMax = Math.max(TM.wMax, SC.w);
+  if (Math.abs(SC.flow) > 0.15) TM.calm = 0; else if (!TM.calm) TM.calm = now;
+  if ((TM.calm && now - TM.calm > 1500 && now - TM.settle > 2500) || now - TM.settle > 6000) scaleFinish();
+}
+function scaleFinish() {
+  if (!TM.run) return;
+  const t = TM.tStop ?? (performance.now() - TM.t0) / 1000, w = Math.max(0, SC.w < TM.wMax - 3 ? TM.wMax : SC.w), tgt = F.tasse / 10;
+  // Apprentissage du décalage d'arrêt : ce qui coule encore après l'alerte, en secondes de débit
+  if (TM.flowStop > 0.5) S.scaleLag = clamp(S.scaleLag + 0.5 * (w - tgt) / TM.flowStop, 0, 4);
+  save('settings', S);
+  closeTimer(); beep(false);
+  F.temps = clamp(Math.round(t), 1, 120); F.tasse = Math.round(w * 10); F.preinf = preinfS();
+  renderForm(); toast(`Pesé : ${fr(w)} g en ${Math.round(t)} s. Goûte, choisis le goût et valide.`);
+}
+let scRaf = 0;
+function scaleLive() { // mise à jour légère, au plus une fois par image
+  if (scRaf) return; scRaf = requestAnimationFrame(() => {
+    scRaf = 0;
+    const el = $('scW'); if (el) el.innerHTML = `${fr(SC.w)}<small> g</small>`;
+    if (!$('timer').classList.contains('hidden')) renderTimer();
+  });
+}
+function scaleUi() {
+  const c = $('scaleCard'); if (!c) return;
+  c.classList.toggle('hidden', !BT);
+  if (!BT) return;
+  c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance ${esc(SC.dev?.name || '')}</div><div class="sub">connectée${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
+      <div class="scalew" id="scW">${fr(SC.w)}<small> g</small></div></div>
+    <div class="scalebtns"><button class="secondary" data-sc="tare">Tarer</button><button class="secondary" data-sc="dose">→ Dose</button><button class="secondary" data-sc="tasse">→ En tasse</button></div>
+    <button class="linkbtn" data-sc="off">Déconnecter</button>`
+    : `<div class="row"><div><div class="name">Balance Bluetooth</div><div class="sub">${S.scaleName ? `${esc(S.scaleName)} · ` : ''}poids en direct et alerte au poids visé</div></div></div>
+    <div class="scalebtns"><button class="secondary" data-sc="on">${SC.busy ? 'Connexion…' : '⚖️ Connecter'}</button></div>`;
+  if (!$('timer').classList.contains('hidden')) renderTimer();
 }
 
 /* =====================================================================
@@ -1444,6 +1582,15 @@ $('moulinChips').addEventListener('click', (e) => {
 $('puckBtns').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; F.puck = F.puck === b.dataset.puck ? '' : b.dataset.puck; renderForm(); });
 $('saveBtn').onclick = onSave;
 $('openTimer').onclick = openTimer;
+$('scaleCard').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-sc]'); if (!b) return;
+  const a = b.dataset.sc;
+  if (a === 'on') return scaleConnect();
+  if (a === 'off') return scaleDisconnect();
+  if (a === 'tare') return scaleSend(0x01);
+  if (a === 'dose') { F.dose = clamp(Math.round(SC.w * 10), 0, 300); F.tasse = Math.round(F.dose * profile(cafeByName(F.cafe)?.torrefaction).target); renderForm(); return toast(`Dose : ${fr(SC.w)} g`); }
+  if (a === 'tasse') { F.tasse = clamp(Math.round(SC.w * 10), 0, 1500); renderForm(); return toast(`En tasse : ${fr(SC.w)} g`); }
+});
 $('recoBox').addEventListener('click', (e) => {
   if (e.target.id !== 'applyReco') return;
   const x = recoFor(F.cafe)?.recipe; if (!x) return;
@@ -1453,6 +1600,7 @@ $('recoBox').addEventListener('click', (e) => {
 $('timerInner').addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.tm) { const [k, d] = b.dataset.tm.split(':'); S.timer[k] = clamp(S.timer[k] + +d, 0, 30); save('settings', S); if (!editingId) { F.preinf = preinfS(); renderForm(); } return renderTimer(); }
+  if (b.id === 'scConnect') return scaleConnect();
   if (b.id === 'tmGo') return TM.run ? stopTimer() : startTimer();
   if (b.id === 'tmClose') closeTimer();
 });
@@ -1487,6 +1635,7 @@ $('anaList').addEventListener('click', (e) => {
 prefill(cafeByName(S.cafe) ? S.cafe : cafes[0]?.nom || '');
 $('formTip').textContent = pickTip(null, null);
 renderAll();
+scaleUi();
 
 // Demande à Chrome de ne pas effacer les données de l'app si le téléphone manque de place
 navigator.storage?.persist?.();
