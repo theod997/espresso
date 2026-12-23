@@ -265,7 +265,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 <body>
 
 <header>
-  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v17</small></h1>
+  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v18</small></h1>
 </header>
 
 <!-- ============ Onglet Shot ============ -->
@@ -405,9 +405,10 @@ let shots = load('shots', []);
 let cafes = load('cafes', null) || [...new Map(shots.map((s) => [s.cafe, { nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' }])).values()];
 let next = load('next', {});         // "prochaine recette" par café
 let S = load('settings', { cafe: '', tipIdx: 0 });
+if (!S.pi33) { S.pi33 = 1; if (S.timer) { S.timer.on = 3; S.timer.pause = 3; } save('settings', S); } // déc. 2026 : routine 3 s de pompe, 3 s de pause
 if (S.scaleLag == null) S.scaleLag = 1.2; // secondes de débit qui coulent encore après l'alerte d'arrêt (appris)
 if (S.timer && S.timer.drop == null) S.timer.drop = 8; // délai pompe → première goutte, quand la balance lance le chrono
-if (!S.timer) S.timer = { drop: 8, on: 3, pause: 5 }; // pré-infusion par impulsion, réglée dans le minuteur
+if (!S.timer) S.timer = { drop: 8, on: 3, pause: 3 }; // pré-infusion par impulsion, réglée dans le minuteur
 const preinfS = () => (S.timer.on || S.timer.pause ? S.timer.on + S.timer.pause : 0);
 if (!S.paniers) S.paniers = ['IMS 18 g', 'Gaggia d’origine'];
 // Moulins : « crans » = réglage entier en clics (K6), « continu » = sans crans, réglage décimal
@@ -1004,7 +1005,8 @@ function stopTimer() {
    Protocole publié par Bookoo (github.com/BooKooCode/OpenSource) : service 0x0FFE,
    poids en notifications sur 0xFF11 (trames de 20 octets), commandes sur 0xFF12. */
 const BT = !!navigator.bluetooth;
-const SC = { dev: null, cmd: null, ok: false, busy: false, want: false, w: 0, raw: 0, base: 0, flow: 0, bat: null, ms: 0, msAt: 0, mute: 0, auto: false };
+const SC = { dev: null, cmd: null, ok: false, busy: false, want: false, w: 0, raw: 0, base: 0, flow: 0, bat: null, ms: 0, msAt: 0, mute: 0, auto: false,
+  dosed: false, still: [], cand: null, reset: false, went: false }; // dosed : dose déjà pesée, le prochain écoulement est le shot
 function scaleParse(v) {
   if (v.byteLength < 20 || v.getUint8(0) !== 0x03 || v.getUint8(1) !== 0x0b) return;
   let x = 0; for (let i = 0; i < 19; i++) x ^= v.getUint8(i);
@@ -1018,7 +1020,7 @@ function scaleParse(v) {
   const go = SC.msAt > 0 && ms > SC.ms && ms < 5000 && (SC.ms === 0 || now - SC.msAt > 1000) && now > SC.mute;
   if (ms !== SC.ms || !SC.msAt) { SC.ms = ms; SC.msAt = now; }
   scaleSample(raw, now);
-  if (go) scaleAutoStart();
+  if (go) { SC.went = true; scaleAutoStart(); }
   scaleLive();
 }
 // Poids net dans le minuteur. La balance peut se tarer seule (mode automatique) ou ignorer notre tare :
@@ -1028,7 +1030,7 @@ function scaleSample(raw, now) {
   SC.raw = raw;
   if (TM.tStop == null && (jump ? !TM.run || TM.pg == null || raw < SC.base : raw < SC.base && TM.pg == null)) { SC.base = raw; TM.rise = 0; }
   SC.w = open ? Math.round((raw - SC.base) * 100) / 100 : raw;
-  if (!open) return;
+  if (!open) return scaleIdle(raw, now);
   if (!TM.run) { // chrono oublié : les premières gouttes le lancent, avec un départ estimé
     if (SC.w < 0.2) TM.rise = 0; else if (!TM.rise) TM.rise = now;
     if (SC.w >= 0.8 && SC.w < 8 && TM.rise && now - TM.rise > 1000) startTimer(firstDropUsual());
@@ -1045,17 +1047,47 @@ function scaleSample(raw, now) {
     scaleFinish();
   }
 }
-// Lancement par la balance : ouvre le minuteur s'il est fermé et démarre le chrono
-function scaleAutoStart() {
-  if (TM.run) return;
-  const closed = $('timer').classList.contains('hidden'), net = SC.raw - SC.base;
-  if (net > 8) return;
-  if (closed) {
-    if ($('tabShot').classList.contains('hidden') || !$('result').classList.contains('hidden') || editingId || !F.cafe) return;
-    const b0 = SC.base; openTimer(); SC.base = b0; SC.w = net;
+// Minuteur fermé : d'abord les grains (la dose est notée quand le poids est stable), ensuite seulement le shot
+function scaleIdle(raw, now) {
+  if (!SC.dosed) {
+    SC.still.push([now, raw]); while (now - SC.still[0][0] > 2500) SC.still.shift();
+    const v = SC.still.map((q) => q[1]);
+    if (!editingId && now - SC.still[0][0] > 2000 && Math.abs(raw - F.dose / 10) <= 1 && Math.max(...v) - Math.min(...v) <= 0.1) scaleDosed(raw);
+    return;
   }
-  SC.auto = net >= 0.1; // du café coule déjà : mode automatique ; sinon chrono lancé à la main sur la balance
-  startTimer(SC.auto ? firstDropUsual() : 0, true);
+  if (!SC.reset && SC.ms > 0 && now - SC.msAt > 1000) { SC.reset = true; scaleReady(); } // les grains avaient lancé le chrono de la balance
+  const c = SC.cand; if (!c) return;
+  // Un expresso coule lentement et sans arrêt ; du café versé arrive d'un coup ou par paquets
+  c.l.push([now, raw]);
+  const back = (d) => (c.l.find((q) => q[0] >= now - d) || c.l[0])[1];
+  if (raw - back(500) > 2.5 || raw < c.raw - 1 || now - c.t > 12000) { SC.cand = null; return; }
+  if (now - c.t < 2000) return;
+  const w = [0, 500, 1000, 1500].map((d) => back(d) - back(d + 500));
+  if (w.every((x) => x >= 0.05) && raw - back(2000) < 8) { SC.cand = null; scaleAutoStart(c); }
+}
+function scaleDosed(g) {
+  if (g) { const r = profile(cafeByName(F.cafe)?.torrefaction).target; F.dose = Math.round(g * 10); F.tasse = Math.round(F.dose * r); renderForm(); beep(false); toast(`Dose notée : ${fr(g)} g. Le chrono partira quand le café coulera.`); }
+  if (SC.went) SC.auto = true; // le chrono de la balance est parti pendant la pesée : elle est en automatique
+  SC.dosed = true; SC.reset = false; SC.cand = null; SC.still = []; scaleUi();
+}
+function scaleNewShot() { SC.dosed = false; SC.went = false; SC.cand = null; SC.still = []; scaleUi(); }
+// Lancement par la balance : ouvre le minuteur s'il est fermé et démarre le chrono
+function scaleAutoStart(c) {
+  if (TM.run) return;
+  const now = performance.now(), net = SC.raw - SC.base;
+  if (!$('timer').classList.contains('hidden')) { // minuteur déjà ouvert : c'est forcément le shot
+    if (net > 8) return;
+    SC.auto = SC.auto || net >= 0.1; // du café coule déjà : mode automatique ; sinon chrono lancé à la main sur la balance
+    return startTimer(net >= 0.1 ? firstDropUsual() : 0, true);
+  }
+  if (net >= 0.1) SC.auto = true;
+  if ($('tabShot').classList.contains('hidden') || !$('result').classList.contains('hidden') || editingId || !F.cafe || !SC.dosed) return;
+  if (!c) { SC.cand = { t: now, raw: SC.raw, l: [] }; return; } // à confirmer pendant 2 s
+  const usual = firstDropUsual();
+  openTimer(); SC.base = c.raw; SC.w = SC.raw - c.raw;
+  startTimer(usual + (now - c.t) / 1000, true);
+  c.l.forEach((q) => TM.raw.push([(q[0] - TM.t0) / 1000, Math.max(0, q[1] - c.raw)])); // les 2 s d'observation font partie du shot
+  TM.pg = usual; renderTimer();
 }
 // Mode automatique resté sur le résultat du shot précédent : on remet la balance en attente
 function scaleReady() {
@@ -1136,7 +1168,7 @@ function scaleFinish() {
   // Apprentissage du décalage d'arrêt : ce qui coule encore après l'alerte, en secondes de débit
   if (TM.flowStop > 0.5) S.scaleLag = clamp(S.scaleLag + 0.5 * (w - tgt) / TM.flowStop, 0, 4);
   save('settings', S);
-  closeTimer(); beep(false);
+  closeTimer(); beep(false); scaleNewShot();
   F.temps = clamp(Math.round(t), 1, 120); F.tasse = Math.round(w * 10); F.preinf = preinfS();
   const holes = TM.raw.some((q, k) => k > 1 && q[0] - TM.raw[k - 1][0] > 2); // connexion perdue en route : courbe inutilisable
   F.courbe = holes ? null : { w: resample(TM.raw), stop: Math.round(t * 10) / 10, fin: Math.round(w * 10) / 10, ...(TM.est ? { est: 1 } : {}) };
@@ -1152,9 +1184,10 @@ function scaleLive() { // mise à jour légère, au plus une fois par image
 }
 // Aide au dosage : écart avec la dose du formulaire tant que le poids ressemble à une dose
 function doseHint() {
+  if (SC.dosed) return `<b style="color:var(--good)">✓ Dose : ${fr(F.dose / 10)} g.</b> Pose la tasse, le chrono partira quand ça coulera.`;
   const d = SC.w - F.dose / 10;
-  if (SC.w < 3 || SC.w > F.dose / 10 + 6) return `Dose visée : ${fr(F.dose / 10)} g`;
-  return Math.abs(d) < 0.15 ? '<b style="color:var(--good)">✓ Dose atteinte</b>' : d < 0 ? `Encore <b>${fr(-d)} g</b>` : `<b style="color:var(--warn)">${fr(d)} g</b> en trop`;
+  if (SC.w < 3 || SC.w > F.dose / 10 + 6) return `Pèse tes grains : ${fr(F.dose / 10)} g visés`;
+  return Math.abs(d) < 0.15 ? '<b style="color:var(--good)">✓ Dose atteinte</b>, ne touche plus à rien 2 s' : d < 0 ? `Encore <b>${fr(-d)} g</b>` : `<b style="color:var(--warn)">${fr(d)} g</b> en trop`;
 }
 function scaleUi() {
   const c = $('scaleCard'); if (!c) return;
@@ -1164,10 +1197,11 @@ function scaleUi() {
     c.innerHTML = `<div class="name">Balance Bluetooth</div><div class="sub">${ios ? 'L’iPhone et l’iPad ne permettent pas aux applis web de se connecter en Bluetooth.' : 'Ce navigateur ne donne pas accès au Bluetooth. Ouvre l’appli dans Google Chrome.'}</div>`;
     return;
   }
-  c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance connectée</div><div class="sub">chrono lancé dès que ça coule${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
+  c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance connectée</div><div class="sub">${SC.dosed ? 'prête pour le shot' : 'étape 1 : les grains'}${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
       <div class="scalew" id="scW">${fr(SC.w)}<small> g</small></div></div>
     <div class="small" id="scHint" style="margin-top:6px">${doseHint()}</div>
     <div class="scalebtns"><button class="secondary" data-sc="tare">Tarer</button><button class="secondary" data-sc="dose">→ Dose</button><button class="secondary" data-sc="tasse">→ En tasse</button></div>
+    ${SC.dosed ? '<button class="linkbtn" data-sc="again">Repeser les grains</button>' : '<button class="linkbtn" data-sc="dosed">Dose déjà pesée</button>'}
     <button class="linkbtn" data-sc="off">Déconnecter</button>`
     : `<div class="row"><div><div class="name">Balance Bluetooth</div><div class="sub">${S.scaleName ? `${esc(S.scaleName)} · ` : ''}poids en direct et alerte au poids visé</div></div></div>
     <div class="scalebtns"><button class="secondary" data-sc="on">${SC.busy ? 'Connexion…' : '⚖️ Connecter'}</button></div>`;
@@ -1745,8 +1779,10 @@ $('scaleCard').addEventListener('click', (e) => {
   const a = b.dataset.sc;
   if (a === 'on') return scaleConnect();
   if (a === 'off') return scaleDisconnect();
+  if (a === 'dosed') return scaleDosed(0);
+  if (a === 'again') return scaleNewShot();
   if (a === 'tare') return scaleSend(0x01);
-  if (a === 'dose') { F.dose = clamp(Math.round(SC.w * 10), 0, 300); F.tasse = Math.round(F.dose * profile(cafeByName(F.cafe)?.torrefaction).target); renderForm(); return toast(`Dose : ${fr(SC.w)} g`); }
+  if (a === 'dose') { F.dose = clamp(Math.round(SC.w * 10), 0, 300); F.tasse = Math.round(F.dose * profile(cafeByName(F.cafe)?.torrefaction).target); renderForm(); scaleDosed(0); return toast(`Dose : ${fr(SC.w)} g`); }
   if (a === 'tasse') { F.courbe = null; F.tasse = clamp(Math.round(SC.w * 10), 0, 1500); renderForm(); return toast(`En tasse : ${fr(SC.w)} g`); }
 });
 $('recoBox').addEventListener('click', (e) => {
