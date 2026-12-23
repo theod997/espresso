@@ -205,6 +205,9 @@ nav.tabs button.sel { color: var(--accent); }
 .tscale .f { font-size: 15px; color: var(--muted); font-weight: 600; }
 .tbar { height: 10px; border-radius: 6px; background: var(--surface2); overflow: hidden; margin: 8px 0 2px; }
 .tbar i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
+svg.curve { display: block; width: 100%; height: 130px; margin-top: 10px; }
+.curveax { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.curvebox { margin: 8px 0; font-size: 14px; } .curvebox summary { cursor: pointer; padding: 6px 0; color: var(--muted); }
 .tphase.stop { background: var(--bad); color: #fff; }
 .tphase.stop .nx { color: #fff; }
 .recobox { margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--surface2); }
@@ -262,7 +265,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 <body>
 
 <header>
-  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v16</small></h1>
+  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v17</small></h1>
 </header>
 
 <!-- ============ Onglet Shot ============ -->
@@ -386,7 +389,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 /* =====================================================================
    1. Constantes (tout est stocké sur le téléphone, rien n'est envoyé ailleurs)
    ===================================================================== */
-const HEADER = ['id', 'date', 'heure', 'cafe', 'torrefaction', 'dose_g', 'tasse_g', 'ratio', 'temps_s', 'mouture', 'gout', 'note', 'panier', 'puck_screen', 'preinfusion_s', 'moulin']; // colonnes de l'export CSV
+const HEADER = ['id', 'date', 'heure', 'cafe', 'torrefaction', 'dose_g', 'tasse_g', 'ratio', 'temps_s', 'mouture', 'gout', 'note', 'panier', 'puck_screen', 'preinfusion_s', 'moulin', 'premiere_goutte_s', 'debit_moyen_g_s', 'courbe']; // colonnes de l'export CSV
 const TIME_LO = 25, TIME_HI = 30;
 const PREINF = 6; // secondes approximatives avant les premières gouttes (sert à estimer le temps à 1:2)
 
@@ -403,7 +406,8 @@ let cafes = load('cafes', null) || [...new Map(shots.map((s) => [s.cafe, { nom: 
 let next = load('next', {});         // "prochaine recette" par café
 let S = load('settings', { cafe: '', tipIdx: 0 });
 if (S.scaleLag == null) S.scaleLag = 1.2; // secondes de débit qui coulent encore après l'alerte d'arrêt (appris)
-if (!S.timer) S.timer = { on: 3, pause: 5 }; // pré-infusion par impulsion, réglée dans le minuteur
+if (S.timer && S.timer.drop == null) S.timer.drop = 8; // délai pompe → première goutte, quand la balance lance le chrono
+if (!S.timer) S.timer = { drop: 8, on: 3, pause: 5 }; // pré-infusion par impulsion, réglée dans le minuteur
 const preinfS = () => (S.timer.on || S.timer.pause ? S.timer.on + S.timer.pause : 0);
 if (!S.paniers) S.paniers = ['IMS 18 g', 'Gaggia d’origine'];
 // Moulins : « crans » = réglage entier en clics (K6), « continu » = sans crans, réglage décimal
@@ -460,11 +464,50 @@ const cafeByName = (n) => cafes.find((c) => c.nom === n);
 const roastOf = (shot) => shot.torrefaction || cafeByName(shot.cafe)?.torrefaction || 'moyenne';
 const inTarget = (s) => { const p = profile(roastOf(s)), R = ratioOf(s); const T = timeRange(s); return R >= p.lo && R <= p.hi && s.temps >= T.lo && s.temps <= T.hi; };
 const isChoked = (s) => { const pi = Number(s.preinf) || 0, R = ratioOf(s); return (s.temps - pi >= 30 && R < 1.2) || (s.temps - pi > 35 && R < 1.5); };
+/* Courbe mesurée par la balance : { w: poids en dixièmes de g toutes les 0,5 s depuis le départ de la pompe,
+   stop: arrêt de la pompe (s), fin: poids final (g), est: départ estimé }.
+   Ignorée si le temps ou le poids du shot a été corrigé à la main ensuite. */
+const CDT = 0.5;
+function resample(raw) {
+  const out = []; if (!raw.length) return out;
+  const end = raw.at(-1)[0]; let k = 0;
+  for (let t = 0; t <= end; t += CDT) { while (k < raw.length - 1 && raw[k + 1][0] <= t) k++; out.push(Math.max(0, Math.round(raw[k][1] * 10))); }
+  return out;
+}
+const curveOf = (s) => (s.courbe?.w?.length > 6 && Math.abs(s.courbe.stop - s.temps) <= 1 && Math.abs(s.courbe.fin - s.tasse) <= 0.5 ? s.courbe : null);
+function curveInfo(s) {
+  const c = curveOf(s); if (!c) return null;
+  const g = c.w.map((x) => x / 10), pi = Number(s.preinf) || 0, iS = Math.min(g.length - 1, Math.round(c.stop / CDT));
+  const f = g.findIndex((x) => x >= 0.5); if (f < 0 || f >= iS) return null;
+  const from = Math.max(f, Math.round(pi / CDT)); // l'écoulement principal commence après la pré-infusion
+  const flow = (i) => (g[i] - g[Math.max(0, i - 4)]) / (Math.min(i, 4) * CDT || 1); // sur 2 s
+  const avg = iS > from ? (g[iS] - g[from]) / ((iS - from) * CDT) : 0;
+  // Canalisation possible : le débit double presque en 2 s, bien après la reprise de la pompe
+  let jump = null;
+  for (let i = from + 12; i <= iS; i++) if (flow(i) - flow(i - 4) > 1.2 && flow(i) > 1.8 * Math.max(0.4, flow(i - 4))) { jump = i * CDT; break; }
+  return { first: f * CDT, avg, end: flow(iS), jump, drip: Math.max(0, c.fin - g[iS]), pre: g[Math.min(iS, Math.round(pi / CDT))], g, est: !!c.est, stop: c.stop };
+}
+const curveText = (k) => `1re goutte ${k.est ? '≈ ' : ''}${Math.round(k.first)} s · débit ${fr(k.avg)} g/s`;
+// lignes : [{ w, ref }] ; ref = shot de référence en pointillés
+function curveSvg(lines, o = {}) {
+  const n = Math.max((o.min || 0) / CDT, ...lines.map((l) => l.w.length)), top = Math.max((o.target || 0) * 1.1, 10, ...lines.flatMap((l) => l.w).map((x) => x / 10));
+  const X = (i) => (i / n * 200).toFixed(1), Y = (v) => (78 - v / top * 74).toFixed(1);
+  return `<svg class="curve" viewBox="0 0 200 80" preserveAspectRatio="none" role="img" aria-label="Poids en tasse selon le temps">
+    ${o.target ? `<line x1="0" x2="200" y1="${Y(o.target)}" y2="${Y(o.target)}" stroke="var(--good)" stroke-width="1" vector-effect="non-scaling-stroke"/>` : ''}
+    ${o.stop ? `<line x1="${X(o.stop / CDT)}" x2="${X(o.stop / CDT)}" y1="0" y2="80" stroke="var(--muted)" stroke-width="1" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>` : ''}
+    ${lines.map((l) => `<polyline points="${l.w.map((v, i) => `${X(i)},${Y(v / 10)}`).join(' ')}" fill="none" stroke="var(--${l.ref ? 'muted' : 'accent'})" stroke-width="${l.ref ? 1.5 : 2.5}" ${l.ref ? 'stroke-dasharray="4 3" opacity=".7"' : ''} vector-effect="non-scaling-stroke"/>`).join('')}</svg>
+    <div class="curveax"><span>0 s</span><span>${Math.round(n * CDT)} s</span></div>`;
+}
 // Temps qu'aurait eu le shot au rendement cible (si le poids en tasse est hors cible), pré-infusion comprise
 function eqTime(s) {
   const P = profile(roastOf(s)), R = ratioOf(s), pi = Number(s.preinf) || 0;
   if ((R >= P.lo && R <= P.hi) || !(s.tasse > 0)) return s.temps;
-  const ty = s.dose * P.target;
+  const ty = s.dose * P.target, k = curveInfo(s);
+  if (k) { // mesuré : instant où il aurait fallu couper, égouttage compris
+    const i = k.g.findIndex((x) => x + k.drip >= ty);
+    if (i >= 0 && i * CDT <= k.stop) return Math.round(i * CDT);
+    if (k.end > 0.3) return Math.round(k.stop + Math.max(0, ty - s.tasse) / k.end);
+  }
   return Math.round(PREINF + pi + (s.temps - PREINF - pi) * ty / s.tasse);
 }
 // Apprend sur l'historique d'un café (même moulin) combien de secondes change un pas de mouture.
@@ -522,7 +565,7 @@ function solve(A, b) { // élimination de Gauss avec pivot partiel
 let GM = null; // modèle en cache, recalculé quand les shots changent
 let GMsig = '';
 function globalModel() {
-  const sig = today() + ':' + shots.length + ':' + shots.map((s) => s.id + s.clics + s.temps + s.tasse + (s.panier || '') + (s.puck || '') + (s.preinf || '')).join(',');
+  const sig = today() + ':' + shots.length + ':' + shots.map((s) => s.id + s.clics + s.temps + s.tasse + (s.panier || '') + (s.puck || '') + (s.preinf || '') + (s.courbe ? 'c' : '')).join(',');
   if (sig === GMsig) return GM;
   GMsig = sig; GM = null;
   const data = shots.filter((s) => s.dose > 0 && s.tasse > 0 && s.cafe && !isChoked(s)).map((s) => {
@@ -536,7 +579,7 @@ function globalModel() {
   const now = dayNum(today());
   data.forEach((d) => {
     const newer = data.filter((e) => e.c === d.c && e.g === d.g && sortKey(e.s) > sortKey(d.s)).length;
-    d.w = Math.max(0.05, 0.5 ** (Math.max(0, now - dayNum(d.s.date)) / 30) * 0.5 ** (newer / 4));
+    d.w = Math.max(0.05, 0.5 ** (Math.max(0, now - dayNum(d.s.date)) / 30) * 0.5 ** (newer / 4)) * (curveOf(d.s) ? (d.s.courbe.est ? 0.5 : 2) : 1); // pesé en direct : plus fiable ; départ estimé : moins
   });
   const groups = [...new Set(data.map((d) => d.g))], cafesL = [...new Set(data.map((d) => d.c))];
   const xbar = Object.fromEntries(groups.map((g) => { const l = data.filter((d) => d.g === g); return [g, l.reduce((a, d) => a + d.x, 0) / l.length]; }));
@@ -593,7 +636,7 @@ const shotsOf = (cafe) => shots.filter((s) => s.cafe === cafe).sort((a, b) => so
 /* =====================================================================
    4. Formulaire de saisie
    ===================================================================== */
-const F = { cafe: '', moulin: '', dose: 180, clics: 30, temps: 28, tasse: 360, gout: '', note: '', panier: '', puck: '', preinf: 0 }; // dose et tasse en dixièmes de gramme
+const F = { cafe: '', moulin: '', dose: 180, clics: 30, temps: 28, tasse: 360, gout: '', note: '', panier: '', puck: '', preinf: 0, courbe: null, visee: 0 }; // dose et tasse en dixièmes de gramme
 let editingId = null;
 
 function prefill(cafe) {
@@ -608,7 +651,7 @@ function prefill(cafe) {
   } else { F.dose = 180; F.temps = 28; F.tasse = Math.round(180 * profile(cafeByName(cafe)?.torrefaction).target); const r = cafe && recoFor(cafe); if (r) F.clics = r.recipe.clics; }
   F.panier = last?.panier || ''; F.puck = last?.puck || ''; F.preinf = preinfS();
   F.moulin = moulinOf(rec?.moulin || pl?.recipe.moulin || last?.moulin || S.moulin).nom;
-  F.gout = ''; F.note = ''; $('note').value = '';
+  F.gout = ''; F.note = ''; F.courbe = null; $('note').value = '';
   save('settings', S);
 }
 
@@ -846,6 +889,7 @@ async function onSave() {
 
   const cafe = cafeByName(F.cafe);
   const data = { cafe: F.cafe, torrefaction: cafe?.torrefaction || '', dose, tasse, temps: F.temps, clics: F.clics, moulin: F.moulin, gout: F.gout, note: $('note').value.trim(), panier: F.panier, puck: F.puck, preinf: F.preinf };
+  if (F.courbe) data.courbe = F.courbe;
 
   if (editingId) {
     const s = shots.find((x) => String(x.id) === String(editingId));
@@ -860,14 +904,15 @@ async function onSave() {
   delete next[F.cafe];
   saveAll();
   showResult(shot, prev);
+  if (F.courbe) { scaleReady(); F.tasse = Math.round(timerTarget() * 10); F.courbe = null; } // l'objectif revient, pas le poids obtenu
   F.gout = ''; $('note').value = ''; renderAll();
 }
 
 /* ---------- Minuteur guidé (pré-infusion par impulsion) ---------- */
 // Séquence : pompe ON de 0 à « on » s, pompe OFF jusqu'à « on + pause » s, puis pompe ON jusqu'au poids cible.
-const TM = { t0: 0, run: false, iv: 0, phase: -1, lock: null, ac: null };
+const TM = { raw: [], pg: null, rise: 0, t0: 0, run: false, iv: 0, phase: -1, lock: null, ac: null };
 const tSteps = () => {
-  const on = S.timer.on, pz = S.timer.pause, y = gr(F.tasse / 10);
+  const on = S.timer.on, pz = S.timer.pause, y = gr(timerTarget());
   if (!on && !pz) return [{ from: 0, to: Infinity, on: true, label: 'Pompe ON', what: `jusqu'à ${y} g en tasse` }];
   return [
     { from: 0, to: on, on: true, label: 'Pompe ON', what: `pré-infusion, 0 à ${on} s` },
@@ -884,56 +929,74 @@ function beep(long) {
   } catch {}
   navigator.vibrate?.(long ? [300] : [120]);
 }
+// Poids visé. Après un shot pesé, le champ « En tasse » contient le poids obtenu : on garde l'objectif d'origine.
+const timerTarget = () => (F.courbe && F.visee && F.tasse === Math.round(F.courbe.fin * 10) ? F.visee : F.tasse) / 10;
 function renderTimer() {
   const steps = tSteps(), el = TM.run ? (performance.now() - TM.t0) / 1000 : 0;
   const i = steps.findIndex((x) => el >= x.from && el < x.to), cur = steps[i];
   if (TM.run && i !== TM.phase) { if (TM.phase >= 0) beep(true); TM.phase = i; }
   const T = timeRange({ preinf: S.timer.on + S.timer.pause });
   const left = cur.to === Infinity ? '' : `${cur.to === steps[i + 1]?.from && steps[i + 1].on ? 'Pompe ON' : 'Pompe OFF'} dans ${Math.ceil(cur.to - el)} s`;
-  const tgt = F.tasse / 10;
-  if (TM.run && SC.ok && SC.w < Math.min(5, tgt / 2)) TM.armed = true; // la tare a bien été prise
-  if (TM.run && SC.ok && TM.armed && TM.tStop == null && cur.on && i === steps.length - 1 && SC.w + Math.max(0, SC.flow) * S.scaleLag >= tgt) scaleStop(el, true);
+  const tgt = timerTarget(), last = i === steps.length - 1;
+  if (TM.run && SC.ok && TM.pg != null && TM.tStop == null && last && SC.w > 3 && SC.w + liveFlow() * S.scaleLag >= tgt) scaleStop(el, true);
   const stopped = TM.tStop != null;
+  let info = 'pose la tasse : le chrono part dès que ça coule, ou à la main avec la pompe', fl = 0;
+  if (TM.run) {
+    fl = liveFlow();
+    if (stopped) info = 'égouttage…';
+    else if (TM.pg == null) info = 'en attente de la première goutte';
+    else if (last && fl > 0.3) { const end = Math.round(el + Math.max(0, (tgt - SC.w) / fl - S.scaleLag)); info = `à ce débit, fin vers ${end} s ${end < T.lo ? '(rapide)' : end > T.hi ? '(lent)' : '✓'}`; }
+    else info = `première goutte à ${Math.round(TM.pg)} s`;
+  }
   const scaleHtml = !BT ? '' : SC.ok ? `<div class="tscale"><div class="w">${fr(Math.max(0, SC.w))}<small> / ${gr(tgt)} g</small></div>
-      <div class="tbar"><i style="width:${clamp(SC.w / tgt * 100, 0, 100)}%"></i></div>
-      <div class="f">${fr(Math.max(0, SC.flow))} g/s · ${TM.run ? (stopped ? 'égouttage…' : (TM.armed ? 'alerte juste avant le poids visé' : 'tare en attente : appuie sur la tare de la balance')) : 'la balance sera tarée au démarrage'}</div></div>`
+      <div class="tbar"><i style="width:${clamp(SC.w / tgt * 100, 0, 100).toFixed(0)}%"></i></div>
+      <div class="f">${TM.run ? `${fr(fl)} g/s · ` : ''}${info}</div>
+      ${TM.run ? curveSvg([...(TM.ref ? [{ w: TM.ref.w, ref: true }] : []), { w: resample(TM.raw) }], { target: tgt, min: Math.max(45, el) }) : ''}</div>`
     : TM.run ? '' : `<button class="secondary" id="scConnect" style="margin-bottom:10px">${SC.busy ? 'Connexion…' : '⚖️ Connecter la balance Bookoo'}</button>`;
   const parts = [`
     <h2>Minuteur</h2>
     <div class="tclock">${Math.floor(stopped ? TM.tStop : el)}<small> s</small></div>
 `, scaleHtml, `
-    ${stopped ? `<div class="tphase stop">STOP pompe !<span class="nx">Laisse égoutter, le poids final est pris automatiquement</span></div>` : `<div class="tphase ${TM.run ? (cur.on ? 'on' : 'off') : ''}">${TM.run ? cur.label : 'Prêt'}<span class="nx">${TM.run ? (left || `cible ${T.lo}–${T.hi} s · ${gr(F.tasse / 10)} g`) : `Lance le chrono en même temps que la pompe`}</span></div>`}
+    ${stopped ? `<div class="tphase stop">STOP pompe !<span class="nx">Laisse égoutter, le poids final est pris automatiquement</span></div>` : `<div class="tphase ${TM.run ? (cur.on ? 'on' : 'off') : ''}">${TM.run ? cur.label : 'Prêt'}<span class="nx">${TM.run ? (left || `cible ${T.lo}–${T.hi} s · ${gr(tgt)} g`) : `Lance le chrono en même temps que la pompe`}</span></div>`}
     <ol class="tsteps">${steps.map((x, k) => `<li class="${TM.run && k === i ? 'cur' : TM.run && k < i ? 'done' : ''}">${k + 1}. <b>${x.label}</b> · ${x.what}</li>`).join('')}</ol>
     ${TM.run ? '' : `<section class="card">
       <div class="row"><div><div class="name">Pompe ON au début</div><div class="sub">secondes (0 = sans pré-infusion)</div></div>
         <div class="stepper"><button data-tm="on:-1">−</button><div class="val">${S.timer.on}<small> s</small></div><button data-tm="on:1">+</button></div></div>
       <div class="row"><div><div class="name">Pause pompe OFF</div><div class="sub">secondes</div></div>
         <div class="stepper"><button data-tm="pause:-1">−</button><div class="val">${S.timer.pause}<small> s</small></div><button data-tm="pause:1">+</button></div></div>
+      ${BT ? `<div class="row"><div><div class="name">Première goutte à</div><div class="sub">ajouté au temps quand la balance lance le chrono</div></div>
+        <div class="stepper"><button data-tm="drop:-1">−</button><div class="val">${S.timer.drop}<small> s</small></div><button data-tm="drop:1">+</button></div></div>` : ''}
     </section>`}
-`, `<button class="primary" id="tmGo">${stopped ? 'Valider maintenant' : TM.run ? (SC.ok ? 'Stop maintenant' : 'Stop : 36 g atteints'.replace('36', gr(F.tasse / 10))) : '▶ Démarrer'}</button>
+`, `<button class="primary" id="tmGo">${stopped ? 'Valider maintenant' : TM.run ? (SC.ok ? 'Stop maintenant' : `Stop : ${gr(tgt)} g atteints`) : '▶ Démarrer'}</button>
     <button class="secondary" id="tmClose" style="margin-top:10px">${TM.run ? 'Annuler' : 'Fermer'}</button>`];
   const box = $('timerInner');
   if (box.children.length !== parts.length) box.innerHTML = parts.map(() => '<div></div>').join('');
   parts.forEach((h, k) => { const d = box.children[k]; if (d._h !== h) { d._h = h; d.innerHTML = h; } }); // un bouton n'est pas recréé sous le doigt
 }
-function openTimer() { TM.run = false; TM.phase = -1; TM.tStop = null; renderTimer(); $('timer').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
+function openTimer() { TM.run = false; TM.phase = -1; TM.tStop = null; TM.rise = 0; TM.pg = null; TM.raw = []; SC.base = SC.raw; SC.w = 0;
+  TM.ref = shotsOf(F.cafe).filter((x) => x.courbe && inTarget(x) && (x.panier || '') === F.panier && norm(x.gout) !== 'acide' && norm(x.gout) !== 'amer').at(-1)?.courbe || null; // dernier bon shot, en pointillés
+  scaleReady();
+  renderTimer(); $('timer').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
 function closeTimer() {
   clearInterval(TM.iv); TM.run = false; TM.lock?.release?.(); TM.lock = null;
   $('timer').classList.add('hidden'); document.body.style.overflow = '';
 }
-async function startTimer() {
-  beep(false); TM.t0 = performance.now(); TM.run = true; TM.phase = 0; TM.tStop = null; TM.armed = false;
-  if (SC.ok) scaleSend(0x01); // tare : la tasse doit déjà être sur la balance
+async function startTimer(late = 0, byScale = false) { // late : secondes déjà écoulées si le chrono est lancé par les premières gouttes
+  F.visee = Math.round(timerTarget() * 10);
+  TM.t0 = performance.now() - late * 1000; TM.run = true; TM.phase = 0; TM.tStop = null; TM.est = late > 0; TM.pg = null; TM.raw = [[0, 0]];
+  if (TM.est) { TM.phase = tSteps().findIndex((x) => late >= x.from && late < x.to); toast(`Chrono lancé par les premières gouttes, départ estimé à −${Math.round(late)} s`); }
+  else if (SC.ok && !byScale) { SC.base = SC.raw; SC.w = 0; if (Math.abs(SC.raw) > 1) scaleSend(0x01); } // déjà à zéro en mode automatique : on ne touche à rien
+  beep(false);
   try { TM.lock = await navigator.wakeLock?.request('screen'); } catch {}
   TM.iv = setInterval(renderTimer, 200); renderTimer();
 }
 function stopTimer() {
   const el0 = (performance.now() - TM.t0) / 1000;
-  if (SC.ok && TM.tStop == null) return scaleStop(el0, false); // on attend la fin de l'égouttage
-  if (SC.ok) return scaleFinish();
+  if (SC.ok && TM.pg != null && TM.tStop == null) return scaleStop(el0, false); // on attend la fin de l'égouttage
+  if (TM.tStop != null && TM.pg != null) return scaleFinish();
   const el = Math.round(TM.tStop ?? el0);
   closeTimer(); beep(false);
-  F.temps = clamp(el, 1, 120); F.preinf = preinfS();
+  F.courbe = null; F.temps = clamp(el, 1, 120); F.preinf = preinfS();
   renderForm(); toast(`${el} s enregistrées. Pèse la tasse et valide.`);
 }
 
@@ -941,17 +1004,73 @@ function stopTimer() {
    Protocole publié par Bookoo (github.com/BooKooCode/OpenSource) : service 0x0FFE,
    poids en notifications sur 0xFF11 (trames de 20 octets), commandes sur 0xFF12. */
 const BT = !!navigator.bluetooth;
-const SC = { dev: null, cmd: null, ok: false, busy: false, want: false, w: 0, flow: 0, bat: null };
+const SC = { dev: null, cmd: null, ok: false, busy: false, want: false, w: 0, raw: 0, base: 0, flow: 0, bat: null, ms: 0, msAt: 0, mute: 0, auto: false };
 function scaleParse(v) {
   if (v.byteLength < 20 || v.getUint8(0) !== 0x03 || v.getUint8(1) !== 0x0b) return;
   let x = 0; for (let i = 0; i < 19; i++) x ^= v.getUint8(i);
   if (x !== v.getUint8(19)) return;
   const sg = (b) => (b === 45 ? -1 : 1);
-  SC.w = sg(v.getUint8(6)) * ((v.getUint8(7) << 16) | (v.getUint8(8) << 8) | v.getUint8(9)) / 100;
+  const raw = sg(v.getUint8(6)) * ((v.getUint8(7) << 16) | (v.getUint8(8) << 8) | v.getUint8(9)) / 100;
   SC.flow = sg(v.getUint8(10)) * ((v.getUint8(11) << 8) | v.getUint8(12)) / 100;
   SC.bat = v.getUint8(13);
-  if (TM.run && TM.tStop != null) scaleSettle();
+  const ms = (v.getUint8(2) << 16) | (v.getUint8(3) << 8) | v.getUint8(4), now = performance.now();
+  // Le chrono de la balance démarre : en mode automatique, c'est qu'elle a détecté l'écoulement
+  const go = SC.msAt > 0 && ms > SC.ms && ms < 5000 && (SC.ms === 0 || now - SC.msAt > 1000) && now > SC.mute;
+  if (ms !== SC.ms || !SC.msAt) { SC.ms = ms; SC.msAt = now; }
+  scaleSample(raw, now);
+  if (go) scaleAutoStart();
   scaleLive();
+}
+// Poids net dans le minuteur. La balance peut se tarer seule (mode automatique) ou ignorer notre tare :
+// tant que rien n'a coulé, tout saut de plus de 5 g est donc pris comme un nouveau zéro.
+function scaleSample(raw, now) {
+  const open = !$('timer').classList.contains('hidden'), jump = Math.abs(raw - SC.raw) > 5;
+  SC.raw = raw;
+  if (TM.tStop == null && (jump ? !TM.run || TM.pg == null || raw < SC.base : raw < SC.base && TM.pg == null)) { SC.base = raw; TM.rise = 0; }
+  SC.w = open ? Math.round((raw - SC.base) * 100) / 100 : raw;
+  if (!open) return;
+  if (!TM.run) { // chrono oublié : les premières gouttes le lancent, avec un départ estimé
+    if (SC.w < 0.2) TM.rise = 0; else if (!TM.rise) TM.rise = now;
+    if (SC.w >= 0.8 && SC.w < 8 && TM.rise && now - TM.rise > 1000) startTimer(firstDropUsual());
+    if (!TM.run) return;
+  }
+  const t = (now - TM.t0) / 1000;
+  if (TM.tStop != null && SC.w < TM.wMax - 3) return scaleFinish(); // tasse retirée : on garde le dernier poids
+  if (TM.pg == null && SC.w >= 0.5) TM.pg = t;
+  TM.raw.push([t, SC.w]);
+  if (TM.tStop != null) return scaleSettle();
+  // Pompe coupée sans toucher au téléphone : plus rien ne coule, on termine tout seul
+  if (TM.pg != null && SC.w > 10 && t > S.timer.on + S.timer.pause + 5 && t - TM.pg > 6 && liveFlow() < 0.1) {
+    TM.tStop = Math.max(1, TM.raw.find((q) => q[1] >= SC.w - 0.4)[0] - 1); TM.flowStop = 0; TM.wMax = SC.w;
+    scaleFinish();
+  }
+}
+// Lancement par la balance : ouvre le minuteur s'il est fermé et démarre le chrono
+function scaleAutoStart() {
+  if (TM.run) return;
+  const closed = $('timer').classList.contains('hidden'), net = SC.raw - SC.base;
+  if (net > 8) return;
+  if (closed) {
+    if ($('tabShot').classList.contains('hidden') || !$('result').classList.contains('hidden') || editingId || !F.cafe) return;
+    const b0 = SC.base; openTimer(); SC.base = b0; SC.w = net;
+  }
+  SC.auto = net >= 0.1; // du café coule déjà : mode automatique ; sinon chrono lancé à la main sur la balance
+  startTimer(SC.auto ? firstDropUsual() : 0, true);
+}
+// Mode automatique resté sur le résultat du shot précédent : on remet la balance en attente
+function scaleReady() {
+  if (!SC.ok || !SC.auto || !(SC.ms > 0) || performance.now() - SC.msAt < 1000) return;
+  SC.mute = performance.now() + 2000; scaleSend(0x07);
+}
+// Délai habituel entre la pompe et la première goutte pour ce café (à défaut, le réglage du minuteur)
+function firstDropUsual() {
+  const l = shotsOf(F.cafe).filter((x) => x.courbe && !x.courbe.est && (x.panier || '') === F.panier).slice(-5).map((x) => curveInfo(x)?.first).filter((x) => x > 0).sort((a, b) => a - b);
+  return l.length ? l[Math.floor(l.length / 2)] : S.timer.drop;
+}
+// Débit lissé (g/s) sur les 2 dernières secondes
+function liveFlow() {
+  const l = TM.raw, z = l.at(-1); if (!z) return 0;
+  const a = l.find((q) => q[0] >= z[0] - 2); return z[0] - a[0] > 0.8 ? Math.max(0, (z[1] - a[1]) / (z[0] - a[0])) : 0;
 }
 async function scaleSend(c) { // octets : 03 0A c 00 00 checksum
   if (!SC.cmd) return;
@@ -967,13 +1086,14 @@ async function scaleLink(dev) {
   SC.cmd = await srv.getCharacteristic(0xff12);
   wc.addEventListener('characteristicvaluechanged', (e) => scaleParse(e.target.value));
   await wc.startNotifications();
-  SC.ok = true; SC.busy = false; SC.want = true;
+  SC.msAt = 0; SC.ok = true; SC.busy = false; SC.want = true;
   S.scaleName = dev.name || 'BOOKOO'; save('settings', S);
   scaleUi(); toast('Balance connectée');
 }
 async function scaleConnect() {
   if (!BT) return;
   if (SC.busy) return;
+  try { TM.ac = TM.ac || new (window.AudioContext || window.webkitAudioContext)(); } catch {} // le son doit être autorisé par un appui
   let known = SC.dev;
   try {
     if (!known && !SC.pick) known = (await navigator.bluetooth.getDevices?.())?.find((d) => /^BOOKOO/i.test(d.name || '')); // déjà autorisée
@@ -999,35 +1119,42 @@ async function scaleLost() {
 function scaleDisconnect() { SC.want = false; try { SC.dev?.gatt?.disconnect(); } catch {} SC.ok = false; scaleUi(); }
 // Arrêt : pompe à couper maintenant (auto = poids visé presque atteint, l'égouttage finit le travail)
 function scaleStop(el, auto) {
-  TM.calm = 0; TM.tStop = el; TM.flowStop = Math.max(0, SC.flow); TM.wMax = SC.w; TM.settle = performance.now();
+  TM.calm = 0; TM.tStop = el; TM.flowStop = liveFlow(); TM.wMax = SC.w; TM.settle = performance.now();
   beep(true); setTimeout(() => beep(true), 350); navigator.vibrate?.([400, 150, 400]);
   if (!auto) { TM.flowStop = 0; renderTimer(); } // arrêt manuel : on n'apprend pas le décalage
 }
 // Le poids est stable (débit quasi nul pendant 1,5 s) ou 6 s se sont écoulées : on enregistre
 function scaleSettle() {
   const now = performance.now();
-  if (SC.w < TM.wMax - 3) return scaleFinish(); // tasse retirée : on garde le dernier poids
   TM.wMax = Math.max(TM.wMax, SC.w);
-  if (Math.abs(SC.flow) > 0.15) TM.calm = 0; else if (!TM.calm) TM.calm = now;
-  if ((TM.calm && now - TM.calm > 1500 && now - TM.settle > 2500) || now - TM.settle > 6000) scaleFinish();
+  if (liveFlow() > 0.15) TM.calm = 0; else if (!TM.calm) TM.calm = now;
+  if ((TM.calm && now - TM.calm > 500 && now - TM.settle > 2500) || now - TM.settle > 6000) scaleFinish();
 }
 function scaleFinish() {
   if (!TM.run) return;
-  const t = TM.tStop ?? (performance.now() - TM.t0) / 1000, w = Math.max(0, SC.w < TM.wMax - 3 ? TM.wMax : SC.w), tgt = F.tasse / 10;
+  const t = TM.tStop ?? (performance.now() - TM.t0) / 1000, w = Math.max(0, SC.w < TM.wMax - 3 ? TM.wMax : SC.w), tgt = timerTarget();
   // Apprentissage du décalage d'arrêt : ce qui coule encore après l'alerte, en secondes de débit
   if (TM.flowStop > 0.5) S.scaleLag = clamp(S.scaleLag + 0.5 * (w - tgt) / TM.flowStop, 0, 4);
   save('settings', S);
   closeTimer(); beep(false);
   F.temps = clamp(Math.round(t), 1, 120); F.tasse = Math.round(w * 10); F.preinf = preinfS();
+  const holes = TM.raw.some((q, k) => k > 1 && q[0] - TM.raw[k - 1][0] > 2); // connexion perdue en route : courbe inutilisable
+  F.courbe = holes ? null : { w: resample(TM.raw), stop: Math.round(t * 10) / 10, fin: Math.round(w * 10) / 10, ...(TM.est ? { est: 1 } : {}) };
   renderForm(); toast(`Pesé : ${fr(w)} g en ${Math.round(t)} s. Goûte, choisis le goût et valide.`);
 }
 let scRaf = 0;
 function scaleLive() { // mise à jour légère, au plus une fois par image
   if (scRaf) return; scRaf = requestAnimationFrame(() => {
     scRaf = 0;
-    const el = $('scW'); if (el) el.innerHTML = `${fr(SC.w)}<small> g</small>`;
+    const el = $('scW'); if (el) { el.innerHTML = `${fr(SC.w)}<small> g</small>`; $('scHint').innerHTML = doseHint(); }
     if (!$('timer').classList.contains('hidden')) renderTimer();
   });
+}
+// Aide au dosage : écart avec la dose du formulaire tant que le poids ressemble à une dose
+function doseHint() {
+  const d = SC.w - F.dose / 10;
+  if (SC.w < 3 || SC.w > F.dose / 10 + 6) return `Dose visée : ${fr(F.dose / 10)} g`;
+  return Math.abs(d) < 0.15 ? '<b style="color:var(--good)">✓ Dose atteinte</b>' : d < 0 ? `Encore <b>${fr(-d)} g</b>` : `<b style="color:var(--warn)">${fr(d)} g</b> en trop`;
 }
 function scaleUi() {
   const c = $('scaleCard'); if (!c) return;
@@ -1037,8 +1164,9 @@ function scaleUi() {
     c.innerHTML = `<div class="name">Balance Bluetooth</div><div class="sub">${ios ? 'L’iPhone et l’iPad ne permettent pas aux applis web de se connecter en Bluetooth.' : 'Ce navigateur ne donne pas accès au Bluetooth. Ouvre l’appli dans Google Chrome.'}</div>`;
     return;
   }
-  c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance ${esc(SC.dev?.name || '')}</div><div class="sub">connectée${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
+  c.innerHTML = SC.ok ? `<div class="row"><div><div class="name">Balance connectée</div><div class="sub">chrono lancé dès que ça coule${SC.bat != null ? ` · batterie ${SC.bat} %` : ''}</div></div>
       <div class="scalew" id="scW">${fr(SC.w)}<small> g</small></div></div>
+    <div class="small" id="scHint" style="margin-top:6px">${doseHint()}</div>
     <div class="scalebtns"><button class="secondary" data-sc="tare">Tarer</button><button class="secondary" data-sc="dose">→ Dose</button><button class="secondary" data-sc="tasse">→ En tasse</button></div>
     <button class="linkbtn" data-sc="off">Déconnecter</button>`
     : `<div class="row"><div><div class="name">Balance Bluetooth</div><div class="sub">${S.scaleName ? `${esc(S.scaleName)} · ` : ''}poids en direct et alerte au poids visé</div></div></div>
@@ -1062,7 +1190,7 @@ function analyze(shot, prev) {
 
   // Temps "équivalent" : si le poids est loin de la cible, on estime la durée qu'aurait eue le shot à la cible
   let tt = t, est = false;
-  if (!choked && !ratioOk && y > 0) { tt = Math.round(PREINF + pi + (t - PREINF - pi) * targetY / y); est = true; }
+  if (!choked && !ratioOk && y > 0) { tt = eqTime(shot); est = true; }
   const when = est ? `≈ ${tt} s pour ${gr(targetY)} g (estimé d'après ${gr(y)} g en ${t} s)` : `${t} s`;
 
   if (choked) {
@@ -1134,7 +1262,7 @@ function analyze(shot, prev) {
   }
 
   // Régularité : même réglage, temps très différents → préparation du gâteau
-  const eq = (s) => { const r = ratioOf(s); return r >= P.lo && r <= P.hi ? s.temps : Math.round(PREINF + pi + (s.temps - PREINF - pi) * targetY / s.tasse); };
+  const eq = (s) => { const r = ratioOf(s); return r >= P.lo && r <= P.hi ? s.temps : eqTime(s); };
   const same = prev.filter((s) => s.clics === c && moulinOf(s.moulin).nom === M.nom && Math.abs(s.dose - d) <= 0.3 && s.tasse > 0 && (Number(s.preinf) || 0) === pi && (s.panier || '') === (shot.panier || '') && (s.puck || '') === (shot.puck || '') && !((s.temps - pi >= 30 && ratioOf(s) < 1.2))).slice(-2);
   let inconsistent = false;
   if (same.length && !choked) {
@@ -1145,6 +1273,10 @@ function analyze(shot, prev) {
         text: `À ${gSet(M, c)} tu as eu ${times.map((x) => x + ' s').join(', ')} : piste préparation du gâteau (canalisation). WDT, distribution, tassage bien à plat.` });
     }
   }
+
+  const cv = curveInfo(shot);
+  if (cv?.jump && !choked) out.push({ prio: 5, param: 'la préparation', title: `Débit qui s'emballe vers ${Math.round(cv.jump)} s`,
+    text: 'La courbe monte d’un coup : l’eau a peut-être trouvé un passage (canalisation). Soigne le WDT et tasse bien à plat avant de toucher à la mouture.' });
 
   const success = !choked && timeOk && ratioOk && (!shot.gout || norm(shot.gout) === 'equilibre');
   if (success) out.unshift({ prio: 0, param: null, title: 'Shot dans la cible',
@@ -1186,6 +1318,13 @@ function gauge(v, min, max, lo, hi, ok) {
     <div class="mark ${ok ? 'ok' : 'warn'}" style="left:${p(v)}%"></div></div>`;
 }
 
+function curveCard(shot, prev) {
+  const k = curveInfo(shot); if (!k) return '';
+  const ref = prev.filter((x) => curveOf(x) && (x.panier || '') === (shot.panier || '')).at(-1);
+  return `<section class="card"><p class="label">Courbe du shot</p>${curveSvg([...(ref ? [{ w: ref.courbe.w, ref: true }] : []), { w: shot.courbe.w }], { stop: k.stop })}
+    <div class="recipe"><div><b>${k.est ? '≈ ' : ''}${Math.round(k.first)} s</b><span>1re goutte</span></div><div><b>${fr(k.avg)} g/s</b><span>débit moyen</span></div><div><b>${fr(k.drip)} g</b><span>après l'arrêt</span></div></div>
+    <div class="small muted">${ref ? 'En pointillés : ton shot précédent de ce café. ' : ''}${k.pre >= 1 ? `${fr(k.pre)} g avaient déjà coulé avant la fin de la pré-infusion. ` : ''}${k.est ? 'Chrono lancé par les premières gouttes : le temps total est estimé.' : ''}</div></section>`;
+}
 function showResult(shot, prev) {
   const a = analyze(shot, prev);
   const P = a.P, R = a.R;
@@ -1207,6 +1346,7 @@ function showResult(shot, prev) {
       ${gauge(shot.temps, 15 + a.T.p, 45 + a.T.p, a.T.lo, a.T.hi, a.timeOk)}
       <div class="gscale"><span>${15 + a.T.p} s</span><span>cible ${a.T.lo}–${a.T.hi} s${a.T.p ? ` (dont ${a.T.p} s de pré-infusion)` : ''}</span><span>${45 + a.T.p} s</span></div>
     </section>
+    ${curveCard(shot, prev)}
     <div class="onlyone">${only}</div>
     <section class="card"><p class="label">Conseils</p>
       <ol class="advice">${a.list.map((x) => `<li><b>${esc(x.title)}</b>${esc(x.text)}${x.param ? `<div class="tag">Paramètre : ${x.param}</div>` : ''}</li>`).join('')}</ol>
@@ -1372,6 +1512,8 @@ function renderAnalysis() {
     else if (pl.model && pl.model.days >= 3 && pl.model.n >= 4) insights.push('Évolution dans le temps : pas de dérive nette pour l’instant, le café reste stable.');
     else if (pl.model) insights.push('Évolution dans le temps : il faut au moins 4 shots sur 3 jours pour la mesurer.');
     else insights.push(`Varie un peu la mouture (au moins 2 réglages, 3 shots) pour que l’app apprenne la sensibilité de ton ${esc(M.nom)} sur ce café.`);
+    const cvs = list.filter(curveOf).slice(-5), kv = cvs.map(curveInfo).filter(Boolean);
+    if (kv.length >= 2) insights.push(`Mesuré par la balance (${kv.length} derniers shots) : 1re goutte entre ${Math.round(Math.min(...kv.map((x) => x.first)))} et ${Math.round(Math.max(...kv.map((x) => x.first)))} s, débit entre ${fr(Math.min(...kv.map((x) => x.avg)))} et ${fr(Math.max(...kv.map((x) => x.avg)))} g/s.`);
     const consist = list.filter((s) => !isChoked(s)).slice(-6);
     if (consist.length >= 4) {
       const byG = {}; consist.forEach((s) => (byG[s.clics] = byG[s.clics] || []).push(eqTime(s)));
@@ -1448,12 +1590,13 @@ function renderHistory() {
   const list = shots.filter((s) => !histFilter || s.cafe === histFilter).sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
   $('histList').innerHTML = list.length ? list.map((s) => {
     const R = ratioOf(s), ok = inTarget(s);
-    const g = goutLabel[norm(s.gout).replace(/\s/g, '')] || s.gout;
+    const g = goutLabel[norm(s.gout).replace(/\s/g, '')] || s.gout, k = curveInfo(s);
     return `<div class="card shot">
       <div class="top"><b>${esc(s.cafe)}</b><span class="muted small">${dateFr(s.date)} · ${esc(s.heure)}</span></div>
       <div class="vals"><span><span class="dot ${ok ? 'ok' : 'warn'}"></span>1:${fr(R)}</span><span>${fr(s.dose)} g → ${gr(s.tasse)} g</span>
         <span>${s.temps} s</span><span>${gSet(moulinOf(s.moulin), s.clics)}${S.moulins.length > 1 ? ' · ' + esc(moulinOf(s.moulin).nom) : ''}</span>${g ? `<span>${esc(g)}</span>` : ''}
         ${s.panier ? `<span>${esc(s.panier)}</span>` : ''}${s.puck ? `<span>${s.puck === 'oui' ? 'Avec' : 'Sans'} puck screen</span>` : ''}${Number(s.preinf) ? `<span>Pré-inf. ${s.preinf} s</span>` : ''}</div>
+      ${k ? `<details class="curvebox"><summary>📈 ${curveText(k)}</summary>${curveSvg([{ w: s.courbe.w }], { stop: k.stop })}</details>` : ''}
       ${s.note ? `<div class="note">${esc(s.note)}</div>` : ''}
       <div class="acts"><button data-edit="${esc(s.id)}">Modifier</button><button class="danger" data-del="${esc(s.id)}">Supprimer</button></div>
     </div>`;
@@ -1465,7 +1608,7 @@ function startEdit(id) {
   editingId = s.id;
   if (!cafeByName(s.cafe)) { cafes.push({ nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' }); saveAll(); }
   F.cafe = s.cafe; F.dose = Math.round(s.dose * 10); F.clics = s.clics; F.moulin = moulinOf(s.moulin).nom; F.temps = s.temps; F.tasse = Math.round(s.tasse * 10);
-  F.panier = s.panier || ''; F.puck = s.puck || ''; F.preinf = Number(s.preinf) || 0;
+  F.panier = s.panier || ''; F.puck = s.puck || ''; F.preinf = Number(s.preinf) || 0; F.courbe = s.courbe || null; F.visee = 0;
   F.gout = Object.keys(goutLabel).includes(norm(s.gout)) ? { acide: 'acide', equilibre: 'équilibré', amer: 'amer' }[norm(s.gout)] : '';
   $('note').value = s.note || '';
   $('editWhen').textContent = `du ${dateFr(s.date)} à ${s.heure}`;
@@ -1527,6 +1670,7 @@ function importCsv(file) {
         dose: num(get(r, 'dose_g')), tasse: num(get(r, 'tasse_g')), temps: num(get(r, 'temps_s')), clics: num(get(r, 'mouture') || get(r, 'clics_k6')), moulin: get(r, 'moulin'),
         gout: get(r, 'gout'), note: get(r, 'note'), panier: get(r, 'panier'), puck: get(r, 'puck_screen'), preinf: num(get(r, 'preinfusion_s')) };
       if (!s.date || !s.cafe || known.has(key(s))) return;
+      const cb = parseCurve(get(r, 'courbe')); if (cb) s.courbe = cb;
       s.id = nextId(); shots.push(s); known.add(key(s)); added++;
       if (s.moulin && !S.moulins.some((m) => m.nom === s.moulin)) S.moulins.push({ nom: s.moulin, type: s.clics % 1 ? 'continu' : 'crans', pas: 0.1, um: 0, tour: 0 });
       if (!cafeByName(s.cafe)) cafes.push({ nom: s.cafe, torrefaction: s.torrefaction || 'moyenne', date: '' });
@@ -1537,9 +1681,19 @@ function importCsv(file) {
   reader.readAsText(file);
 }
 
+// Courbe en une cellule : « arrêt|poids final|départ estimé|poids en dixièmes de g toutes les 0,5 s »
+function csvCurve(s) {
+  const k = curveInfo(s), c = s.courbe;
+  return [k ? k.first : '', k ? k.avg.toFixed(2) : '', c ? `${c.stop}|${c.fin}|${c.est ? 1 : 0}|${c.w.join(' ')}` : ''];
+}
+function parseCurve(v) {
+  const [stop, fin, est, w] = String(v || '').split('|'); if (!w) return null;
+  const l = w.split(' ').map(Number); if (![+stop, +fin, ...l].every(Number.isFinite)) return null;
+  return { w: l, stop: +stop, fin: +fin, ...(est === '1' ? { est: 1 } : {}) };
+}
 function toRow(s) {
   return [s.id, s.date, s.heure, s.cafe, s.torrefaction || '', String(+Number(s.dose).toFixed(1)), String(+Number(s.tasse).toFixed(1)),
-    ratioOf(s).toFixed(2), s.temps, s.clics, s.gout || '', s.note || '', s.panier || '', s.puck || '', Number(s.preinf) || 0, moulinOf(s.moulin).nom];
+    ratioOf(s).toFixed(2), s.temps, s.clics, s.gout || '', s.note || '', s.panier || '', s.puck || '', Number(s.preinf) || 0, moulinOf(s.moulin).nom, ...csvCurve(s)];
 }
 
 
@@ -1593,7 +1747,7 @@ $('scaleCard').addEventListener('click', (e) => {
   if (a === 'off') return scaleDisconnect();
   if (a === 'tare') return scaleSend(0x01);
   if (a === 'dose') { F.dose = clamp(Math.round(SC.w * 10), 0, 300); F.tasse = Math.round(F.dose * profile(cafeByName(F.cafe)?.torrefaction).target); renderForm(); return toast(`Dose : ${fr(SC.w)} g`); }
-  if (a === 'tasse') { F.tasse = clamp(Math.round(SC.w * 10), 0, 1500); renderForm(); return toast(`En tasse : ${fr(SC.w)} g`); }
+  if (a === 'tasse') { F.courbe = null; F.tasse = clamp(Math.round(SC.w * 10), 0, 1500); renderForm(); return toast(`En tasse : ${fr(SC.w)} g`); }
 });
 $('recoBox').addEventListener('click', (e) => {
   if (e.target.id !== 'applyReco') return;
