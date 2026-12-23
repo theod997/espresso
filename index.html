@@ -265,7 +265,7 @@ dialog ul { padding-left: 20px; margin: 6px 0; }
 <body>
 
 <header>
-  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v18</small></h1>
+  <h1>Espresso 1:2 <small class="muted" style="font-size:12px;font-weight:500">v19</small></h1>
 </header>
 
 <!-- ============ Onglet Shot ============ -->
@@ -1056,14 +1056,25 @@ function scaleIdle(raw, now) {
     return;
   }
   if (!SC.reset && SC.ms > 0 && now - SC.msAt > 1000) { SC.reset = true; scaleReady(); } // les grains avaient lancé le chrono de la balance
-  const c = SC.cand; if (!c) return;
+  if (!SC.cand) { // mode manuel : la balance ne signale rien, on repère nous-mêmes les premières gouttes
+    const net = raw - SC.base;
+    if (net < 0 || net > 8) SC.base = raw; // tasse posée ou retirée : nouveau zéro
+    else if (net >= 0.3) SC.cand = { t: now, raw: SC.base, l: [] };
+    return;
+  }
+  const c = SC.cand;
   // Un expresso coule lentement et sans arrêt ; du café versé arrive d'un coup ou par paquets
   c.l.push([now, raw]);
   const back = (d) => (c.l.find((q) => q[0] >= now - d) || c.l[0])[1];
-  if (raw - back(500) > 2.5 || raw < c.raw - 1 || now - c.t > 12000) { SC.cand = null; return; }
+  if (raw - back(500) > 2.5 || raw < c.raw - 1 || now - c.t > 12000 || (now - c.t > 5000 && raw - back(5000) < 0.1)) { SC.cand = null; SC.base = raw; return; }
   if (now - c.t < 2000) return;
   const w = [0, 500, 1000, 1500].map((d) => back(d) - back(d + 500));
-  if (w.every((x) => x >= 0.05) && raw - back(2000) < 8) { SC.cand = null; scaleAutoStart(c); }
+  if (w.every((x) => x >= 0.05) && raw - back(2000) < 8) {
+    // vrai début : on remonte tant que ça coule sans interruption (une tasse touchée avant ne compte pas)
+    let d = 2000; while (now - d - 100 > c.t && back(d - 400) - back(d + 100) >= 0.05) d += 100;
+    if (now - d - c.t > 700 && back(d) - c.raw < 1) { c.raw = back(d); c.t = now - d; c.l = c.l.filter((q) => q[0] >= c.t); }
+    SC.cand = null; scaleAutoStart(c);
+  }
 }
 function scaleDosed(g) {
   if (g) { const r = profile(cafeByName(F.cafe)?.torrefaction).target; F.dose = Math.round(g * 10); F.tasse = Math.round(F.dose * r); renderForm(); beep(false); toast(`Dose notée : ${fr(g)} g. Le chrono partira quand le café coulera.`); }
